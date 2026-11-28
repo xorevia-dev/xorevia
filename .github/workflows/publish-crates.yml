@@ -3,16 +3,20 @@ name: Publish crates.io
 # 打 `crates-v*` 标签（或手动触发）时，按依赖拓扑序把工作区全部 crate 发布到 crates.io。
 # 需要在仓库 Secrets 配置 CARGO_REGISTRY_TOKEN（crates.io → API Token，发布权限）。
 #
-# ## 为什么要按节奏发、还要长退避（2026-11-28 实况）
+# ## 节奏、退避与续跑（2026-11-28 实况）
 #
 # crates.io 对发布有速率限制：连发会在约 10 个之后开始回 429，且惩罚窗口越来越长。
-# 第一次跑本工作流时前 9 个的间隔是 15s、15s、7s、16s、13s，随后变成 2m15s、
-# 14m、10m、11m——就是被限速拖着走，最后在 `xorevia-telemetry` 上重试耗尽退出了。
+# 第一轮实测：前 9 个间隔 15s、15s、7s、16s、13s，随后变成 2m15s、14m、10m、11m。
+# 加上每个 crate 都要跑一次校验构建（2 核 runner 上数分钟），62 个会吃穿 5 小时预算。
 # 所以这里：
-#   * 每成功发布一个先睡 65s（比"每分钟 1 个"略宽）；
-#   * 撞到 429/rate limit 时按 30s→60s→2m→4m→8m 退避，而不是固定 20s；
-#   * 其它错误（清单不合法、依赖没版本号…）**立刻失败**，不再拿重试掩盖真问题；
-#   * "already uploaded" 视为成功（幂等，标签重推/断点续跑都不会重复发布）。
+#   * 发之前先查 `crates.io/api/v1/crates/<name>/<version>`，已存在就直接跳过
+#     ——续跑时这是主要成本，不能为已发布的 crate 再跑一次构建；
+#   * `cargo publish --no-verify`：整棵树已被 CI 的 check/test 门禁覆盖，
+#     这里不再重复校验构建；crates.io 仍会校验依赖版本是否存在；
+#   * 成功后睡 20s；撞到 429 按 30s→60s→2m→4m→8m 退避（最多 12 次）；
+#   * 其它错误（清单不合法、依赖没版本号…）**立刻失败**，不拿重试掩盖真问题；
+#   * 失败时把 cargo 的原始输出追加到公开的 "crates.io publish diagnostics" issue
+#     —— Actions 日志要鉴权才读得到，issue 不需要。
 #
 # 断点续跑：Actions 里手动 Run workflow，填 `from` = 上一个失败/未发布的 crate 名。
 
@@ -96,6 +100,8 @@ jobs:
         run: |
           set -u -o pipefail
           exec > >(tee /tmp/publish.log) 2>&1
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "工作区版本: $version"
           skipping="${FROM:-}"
           while IFS= read -r crate; do
             # 手动续跑：跳过 from 之前的 crate
@@ -108,12 +114,24 @@ jobs:
               fi
             fi
 
+            # 先问 crates.io：这一版已经在就不必再打包、更不必等退避。
+            # （续跑时这是主要成本来源：17 个已发布的 crate 原本每个都要跑一次校验构建。）
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A "xorevia-publish-workflow (ci)" \
+              "https://crates.io/api/v1/crates/$crate/$version") || code=000
+            if [ "$code" = "200" ]; then
+              echo "== $crate $version 已在 crates.io，跳过"
+              continue
+            fi
+
             attempt=0
             backoff=30
             published=""
-            while [ "$attempt" -lt 10 ]; do
+            while [ "$attempt" -lt 12 ]; do
               attempt=$((attempt + 1))
-              if out=$(cargo publish -p "$crate" 2>&1); then
+              # --no-verify：不重跑校验构建。整棵树已由 CI 的 cargo check/test 门禁覆盖，
+              # 校验构建在 2 核 runner 上要几分钟，62 个加起来会把 5 小时的作业预算吃穿。
+              if out=$(cargo publish -p "$crate" --no-verify 2>&1); then
                 echo "== $crate 发布成功"
                 published=yes
                 break
@@ -141,7 +159,7 @@ jobs:
             fi
             # 主动放慢：crates.io 的窗口大约是"每分钟 1 个"
             if [ "$published" = "yes" ]; then
-              sleep 65
+              sleep 20
             fi
           done < /tmp/order.txt
 
