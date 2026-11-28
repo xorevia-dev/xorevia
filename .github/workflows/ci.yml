@@ -11,6 +11,10 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  issues: write   # 失败诊断要写进公开 issue
+
 jobs:
   test:
     strategy:
@@ -61,7 +65,8 @@ jobs:
               echo '```'
             done
           } > /tmp/report.md
-          gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md
+          gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md || \
+            echo "::warning::诊断 issue 写入失败（权限或 API 问题），失败结论仍由下一步传达"
 
       - name: Fail the job when tests failed
         if: steps.test_default.outcome == 'failure' || steps.test_all.outcome == 'failure'
