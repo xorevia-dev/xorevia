@@ -1,0 +1,115 @@
+[package]
+name = "xorevia-app-shared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/xorevia-dev/xorevia-core"
+description = "三个发行版（独立版 / 内嵌版 / web 管理版）共享的装配与路由：改一处，三个发行版同时生效"
+
+# 为什么要有这一层：三个发行版的差异只在"怎么起进程、谁持有 main"，
+# 而业务路由、状态、中间件顺序、静态挂载规则必须只有一份。
+# 否则同一套 /api 语义在三个二进制里各自漂移，改一个接口要改三处——
+# 这正是历史上最贵的返工来源。
+[lib]
+name = "xorevia_app_shared"
+path = "src/lib.rs"
+
+[dependencies]
+# 依赖整合包 Lite（最小集），依赖键仍叫 xorevia → 业务代码 `use xorevia::prelude::*` 零改动。
+xorevia-lite = { workspace = true, default-features = false }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# 默认启用框架全部能力；`cargo build --no-default-features` 即裁剪为最小内核。
+# 与 app 的那一份保持一致，三个发行版因此共享同一套 feature 口径。
+default = [
+    "static-engine",
+    "cache-control",
+    "range",
+    "compress",
+    "cors",
+    "trace",
+    "rate-limit",
+    "metrics",
+    "reuseport",
+    "ws",
+    "sse",
+    "tls",
+    "panel",
+    "mcp",
+]
+
+static-engine = ["xorevia-lite/static-engine"]
+# 编译期把前端产物烘进二进制（仅内嵌版用；三份 feature 表逐字一致）
+embed-frontend = []
+cache-control = ["xorevia-lite/cache-control"]
+range = ["xorevia-lite/range"]
+compress = ["gzip", "brotli-algo", "xorevia-lite/compress"]
+gzip = ["xorevia-lite/gzip"]
+brotli-algo = ["xorevia-lite/brotli-algo"]
+cors = ["xorevia-lite/cors"]
+trace = ["xorevia-lite/trace"]
+metrics = ["xorevia-lite/metrics"]
+reuseport = ["xorevia-lite/reuseport"]
+rate-limit = ["xorevia-lite/rate-limit"]
+circuit-breaker = ["xorevia-lite/circuit-breaker"]
+ws = ["xorevia-lite/ws"]
+sse = ["xorevia-lite/sse"]
+tls = ["xorevia-lite/tls"]
+http2 = ["xorevia-lite/http2"]
+# HTTP/3（QUIC）：默认不编入（同 nginx 的 `--with-http_v3_module`）；
+# 打开后仍需 `[server] http3 = true` + `[tls]` 证书才会绑 UDP。
+http3 = ["xorevia-lite/http3"]
+multipart = ["xorevia-lite/multipart"]
+# ---- nginx 对齐模块（三个发行版与共享层的 feature 表必须逐字一致）----
+access = ["xorevia-lite/access"]
+access-path = ["xorevia-lite/access-path"]
+access-dynamic = ["xorevia-lite/access-dynamic"]
+location = ["xorevia-lite/location"]
+proxy = ["xorevia-lite/proxy", "location"]
+proxy-tls-upstream = ["xorevia-lite/proxy-tls-upstream"]
+grpc = ["xorevia-lite/grpc", "location"]
+grpc-tls-upstream = ["xorevia-lite/grpc-tls-upstream"]
+headers = ["xorevia-lite/headers"]
+rewrite = ["xorevia-lite/rewrite"]
+realip = ["xorevia-lite/realip"]
+limit-conn = ["xorevia-lite/limit-conn"]
+# ---- Nginx 变量体系与其四个消费方（2026-10-23 批次）----
+geo = ["xorevia-lite/geo"]
+error-page = ["xorevia-lite/error-page"]
+access-log = ["xorevia-lite/access-log"]
+vhost = ["xorevia-lite/vhost"]
+basic-auth = ["xorevia-lite/basic-auth"]
+gunzip = ["xorevia-lite/gunzip"]
+charset = ["xorevia-lite/charset"]
+split-clients = ["xorevia-lite/split-clients"]
+empty-gif = ["xorevia-lite/empty-gif"]
+addition = ["xorevia-lite/addition"]
+sub-filter = ["xorevia-lite/sub-filter"]
+# image-filter：与 sub-filter 同一转发口径（响应图片变换，逐字转发到门面）
+image-filter = ["xorevia-lite/image-filter"]
+mirror = ["xorevia-lite/mirror"]
+auth-request = ["xorevia-lite/auth-request"]
+browser = ["xorevia-lite/browser"]
+secure-link = ["xorevia-lite/secure-link"]
+scgi = ["xorevia-lite/scgi"]
+uwsgi = ["xorevia-lite/uwsgi"]
+fastcgi = ["xorevia-lite/fastcgi"]
+userid = ["xorevia-lite/userid"]
+memcached = ["xorevia-lite/memcached"]
+ssi = ["xorevia-lite/ssi"]
+proxy-cache = ["xorevia-lite/proxy-cache"]
+geoip = ["xorevia-lite/geoip"]
+dav = ["xorevia-lite/dav"]
+referer = ["xorevia-lite/referer"]
+# 运维面板（/api/panel/**）：组件包 xorevia-panel，2026-11-11 从本层迁出
+panel = ["xorevia-lite/panel"]
+# AI MCP 服务端：组件包 xorevia-mcp，2026-11-12 新增
+mcp = ["xorevia-lite/mcp"]
+full = ["xorevia-lite/full"]
+
+[lints]
+workspace = true

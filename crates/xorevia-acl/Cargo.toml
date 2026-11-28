@@ -1,0 +1,31 @@
+[package]
+name = "xorevia-acl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：白名单/黑名单访问控制（IP/CIDR、路径与头部规则、带 TTL 的动态名单）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_acl"
+path = "src/lib.rs"
+
+[features]
+# 三档递进：只开默认 = IP/CIDR；+path-rules 加路径与头部规则；+dynamic-list 加运行时动态名单
+default = ["path-rules", "dynamic-list"]
+path-rules = []
+dynamic-list = []
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-telemetry = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

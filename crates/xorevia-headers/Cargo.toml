@@ -1,0 +1,26 @@
+[package]
+name = "xorevia-headers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：响应头模块（add_header / add_header always / expires）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_headers"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-vars = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

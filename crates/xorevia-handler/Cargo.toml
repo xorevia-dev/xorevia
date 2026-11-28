@@ -1,0 +1,24 @@
+[package]
+name = "xorevia-handler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 处理器层：Handler trait、impl_handler! 元组实现、ErasedHandler 与内置提取器"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_handler"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+[lints]
+workspace = true

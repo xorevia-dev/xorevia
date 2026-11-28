@@ -1,0 +1,24 @@
+[package]
+name = "xorevia-breaker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：按路径分组的熔断器（Closed / Open / HalfOpen）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_breaker"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-telemetry = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+[lints]
+workspace = true

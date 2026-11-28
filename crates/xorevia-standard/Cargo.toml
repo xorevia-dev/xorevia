@@ -1,0 +1,69 @@
+[package]
+name = "xorevia-standard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 整合包 · Standard：静态引擎 + 治理 + 实时 + TLS（对应原 default）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_standard"
+path = "src/lib.rs"
+
+[dependencies]
+# 只有一行 `pub use xorevia_lite::*`，因此这里**不声明任何直接依赖**：
+# 原先登记的 `serde_json` 在本包源码里从未被使用（未用依赖不会告警，所以一直没被发现）。
+xorevia-lite = { workspace = true, features = [
+    "static-engine",
+    "cache-control",
+    "range",
+    "compress",
+    "cors",
+    "trace",
+    "rate-limit",
+    "metrics",
+    "reuseport",
+    "ws",
+    "sse",
+    "tls",
+    "http2",
+] }
+
+[features]
+default = []
+# Standard 之上的可选件（门面上的假开关 `hot-reload` / `tls-reload` 已删除，不再转发）
+circuit-breaker = ["xorevia-lite/circuit-breaker"]
+multipart = ["xorevia-lite/multipart"]
+access = ["xorevia-lite/access"]
+access-path = ["xorevia-lite/access-path"]
+access-dynamic = ["xorevia-lite/access-dynamic"]
+proxy = ["xorevia-lite/proxy"]
+proxy-tls-upstream = ["xorevia-lite/proxy-tls-upstream"]
+# 独立命名空间能力（mail / stream），Standard 之上可单独打开
+mail = ["xorevia-lite/mail"]
+mail-tls = ["xorevia-lite/mail-tls"]
+stream = ["xorevia-lite/stream"]
+stream-tls = ["xorevia-lite/stream-tls"]
+# 运维面板（/api/panel/**）：2026-11-11 从 app 装配层抽出的组件包
+panel = ["xorevia-lite/panel"]
+# AI MCP 服务端：2026-11-12 新增
+mcp = ["xorevia-lite/mcp"]
+headers = ["xorevia-lite/headers"]
+rewrite = ["xorevia-lite/rewrite"]
+realip = ["xorevia-lite/realip"]
+limit-conn = ["xorevia-lite/limit-conn"]
+# 2026-10-23 nginx 对齐批次：变量体系与四个消费方
+geo = ["xorevia-lite/geo"]
+error-page = ["xorevia-lite/error-page"]
+access-log = ["xorevia-lite/access-log"]
+vhost = ["xorevia-lite/vhost"]
+basic-auth = ["xorevia-lite/basic-auth"]
+image-filter = ["xorevia-lite/image-filter"]
+full = ["xorevia-lite/full"]
+
+[lints]
+workspace = true

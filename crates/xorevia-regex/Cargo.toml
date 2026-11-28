@@ -1,0 +1,13 @@
+[package]
+name = "xorevia-regex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "零依赖回溯式正则引擎：nginx 配置层用到的 PCRE 子集"
+
+[dependencies]
+
+[lints]
+workspace = true

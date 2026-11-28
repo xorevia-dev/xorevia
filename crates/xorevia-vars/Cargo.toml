@@ -1,0 +1,21 @@
+[package]
+name = "xorevia-vars"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：Nginx 风格的请求变量求值（$uri/$status/$http_* 等），geo 与 map 的数据源"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_vars"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+
+[lints]
+workspace = true

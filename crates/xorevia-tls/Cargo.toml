@@ -1,0 +1,32 @@
+[package]
+name = "xorevia-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：rustls 封装（证书链 / ALPN / SNI / mTLS）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_tls"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+tokio = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+# 只用于 OCSP 响应验签（`EndEntityCert` / `anchor_from_trusted_cert` / `KeyUsage`）。
+# rustls 没 re-export 这些符号，且它是 rustls 自己的 X.509 库、本来就在依赖树里。
+rustls-webpki = { workspace = true }
+# 只用于 OCSP `CertID` 绑定（SHA-1 over 签发者 Name / SPKI）。
+# 与 `xorevia-ws` 共用工作区已登记的同一个 crate，不是新增依赖，也不是自研哈希。
+sha1 = { workspace = true }
+# 不直接依赖 `ring`：本包只用到 `rustls::crypto::ring::default_provider()`，
+# 那个符号由 rustls 在 `ring` feature（已登记在工作区清单）下自己重导出，
+# 包内没有一处 `ring::` 路径。原先的 `ring = "0.17"` 既是死依赖，又绕过工作区清单写死了版本号。
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "xorevia-geoip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：CIDR 国家表与 geoip_* 变量"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_geoip"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-vars = { workspace = true }
+
+[lints]
+workspace = true

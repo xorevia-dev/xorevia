@@ -1,0 +1,175 @@
+name: Publish crates.io
+
+# 打 `crates-v*` 标签（或手动触发）时，按依赖拓扑序把工作区全部 crate 发布到 crates.io。
+# 需要在仓库 Secrets 配置 CARGO_REGISTRY_TOKEN（crates.io → API Token，发布权限）。
+#
+# ## 为什么要按节奏发、还要长退避（2026-11-28 实况）
+#
+# crates.io 对发布有速率限制：连发会在约 10 个之后开始回 429，且惩罚窗口越来越长。
+# 第一次跑本工作流时前 9 个的间隔是 15s、15s、7s、16s、13s，随后变成 2m15s、
+# 14m、10m、11m——就是被限速拖着走，最后在 `xorevia-telemetry` 上重试耗尽退出了。
+# 所以这里：
+#   * 每成功发布一个先睡 65s（比"每分钟 1 个"略宽）；
+#   * 撞到 429/rate limit 时按 30s→60s→2m→4m→8m 退避，而不是固定 20s；
+#   * 其它错误（清单不合法、依赖没版本号…）**立刻失败**，不再拿重试掩盖真问题；
+#   * "already uploaded" 视为成功（幂等，标签重推/断点续跑都不会重复发布）。
+#
+# 断点续跑：Actions 里手动 Run workflow，填 `from` = 上一个失败/未发布的 crate 名。
+
+on:
+  push:
+    tags: ["crates-v*"]
+  workflow_dispatch:
+    inputs:
+      from:
+        description: "从哪个 crate 开始（留空 = 从拓扑序第一个开始；已发布的会自动跳过）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write   # 失败时把 cargo 的原始报错写进诊断 issue，供无鉴权的一方读取
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compute dependency order
+        run: |
+          cargo metadata --no-deps --format-version 1 > /tmp/meta.json
+          python3 - <<'EOF' > /tmp/order.txt
+          import json
+
+          meta = json.load(open("/tmp/meta.json"))
+          deps = {
+              p["name"]: [d["name"] for d in p["dependencies"] if d.get("path")]
+              for p in meta["packages"]
+              if p.get("publish") != []   # publish = false 的 crate（独立版二进制）不发布
+          }
+          order, done = [], set()
+          while deps:
+              ready = sorted(n for n, ds in deps.items() if all(d in done for d in ds))
+              if not ready:
+                  raise SystemExit(f"path 依赖成环，无法拓扑排序: {sorted(deps)}")
+              for n in ready:
+                  order.append(n)
+                  done.add(n)
+                  del deps[n]
+          print("\n".join(order))
+          EOF
+          cat /tmp/order.txt
+
+      # 前置体检：URL 不可见时，用"哪个 step 失败"来传达诊断结论
+      # （step 名可从公开 API 读到；日志本身需要鉴权）。
+      - name: Diagnose token empty
+        if: env.CARGO_REGISTRY_TOKEN == ''
+        run: |
+          echo "::error::CARGO_REGISTRY_TOKEN 是空的：Secret 没配在 Repository secrets 里，或名字不一致"
+          exit 1
+
+      # 体检仅供参考、绝不拦截：真正说了算的是 `cargo publish`。
+      # （2026-11-28：这条探测先于真实发布失败，把可用的 token 挡在了门外。）
+      - name: Probe token (advisory)
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: |
+          echo "token length: ${#CARGO_REGISTRY_TOKEN}"
+          code=$(curl -sS -o /tmp/me.json -w '%{http_code}' \
+            -H "Authorization: $CARGO_REGISTRY_TOKEN" \
+            -A "xorevia-publish-workflow (ci)" \
+            https://crates.io/api/v1/me) || code=000
+          echo "crates.io /api/v1/me → HTTP $code"
+          head -c 200 /tmp/me.json; echo
+
+      - name: Publish in order
+        id: publish
+        # 失败不立刻终止：先让下一步把 cargo 的原始报错写进诊断 issue
+        # （Actions 日志需要鉴权才读得到，issue 是公开可读的）。
+        continue-on-error: true
+        env:
+          FROM: ${{ github.event.inputs.from }}
+        run: |
+          set -u -o pipefail
+          exec > >(tee /tmp/publish.log) 2>&1
+          skipping="${FROM:-}"
+          while IFS= read -r crate; do
+            # 手动续跑：跳过 from 之前的 crate
+            if [ -n "$skipping" ]; then
+              if [ "$crate" = "$skipping" ]; then
+                skipping=""
+              else
+                echo "-- 跳过 $crate（在 $skipping 之前）"
+                continue
+              fi
+            fi
+
+            attempt=0
+            backoff=30
+            published=""
+            while [ "$attempt" -lt 10 ]; do
+              attempt=$((attempt + 1))
+              if out=$(cargo publish -p "$crate" 2>&1); then
+                echo "== $crate 发布成功"
+                published=yes
+                break
+              fi
+              if echo "$out" | grep -qiE 'already (uploaded|exists)|crate version .* is already'; then
+                echo "== $crate 已在 crates.io，跳过"
+                published=skip
+                break
+              fi
+              if echo "$out" | grep -qiE '429|too many requests|rate limit|try again later'; then
+                echo "== $crate 撞到速率限制，第 $attempt 次重试前睡 ${backoff}s"
+                sleep "$backoff"
+                backoff=$((backoff * 2))
+                [ "$backoff" -gt 480 ] && backoff=480
+                continue
+              fi
+              # 非速率限制的错误：重试只会浪费时间，直接失败并留下 cargo 的原始输出
+              echo "!! $crate 发布失败（非限速错误，不再重试）:"
+              echo "$out" | tail -20
+              exit 1
+            done
+            if [ -z "$published" ]; then
+              echo "!! $crate 在多次限速退避后仍失败；用 workflow_dispatch 填 from=$crate 续跑"
+              exit 1
+            fi
+            # 主动放慢：crates.io 的窗口大约是"每分钟 1 个"
+            if [ "$published" = "yes" ]; then
+              sleep 65
+            fi
+          done < /tmp/order.txt
+
+      - name: Report failure to diagnostics issue
+        if: steps.publish.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -u
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search 'crates.io publish diagnostics in:title' \
+            --json number,title \
+            --jq '.[] | select(.title == "crates.io publish diagnostics") | .number' | head -1)
+          if [ -z "$num" ]; then
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "crates.io publish diagnostics" \
+              --body "发布工作流失败时由 CI 自动追加诊断，供排查使用。")
+            num=${url##*/}
+          fi
+          {
+            echo "**$(date -u +%Y-%m-%dT%H:%M:%SZ)** · tag \`${GITHUB_REF_NAME}\` · token 长度 ${#CARGO_REGISTRY_TOKEN} · [run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo
+            echo '```'
+            tail -n 40 /tmp/publish.log || echo "(无输出)"
+            echo '```'
+          } > /tmp/report.md
+          gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md
+
+      - name: Fail the job when publishing failed
+        if: steps.publish.outcome == 'failure'
+        run: exit 1

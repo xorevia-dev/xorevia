@@ -1,0 +1,35 @@
+[package]
+name = "xorevia-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：SCGI / uWSGI 协议网关"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_gateway"
+path = "src/lib.rs"
+
+[features]
+default = []
+scgi = []
+uwsgi = []
+fastcgi = []
+memcached = []
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-proxy = { workspace = true }
+xorevia-vars = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

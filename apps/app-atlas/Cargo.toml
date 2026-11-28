@@ -1,0 +1,143 @@
+[package]
+name = "xorevia-app-atlas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "独立版（默认发行版）：单二进制 API 服务，像 nginx 一样直接起进程、不托管前端产物"
+
+# 定位：只要 /api，不要 web/。给微服务、sidecar、CLI 式后端用。
+# 与 web 管理版（app）的分界：**不挂静态引擎**，所以未命中路径一律 404 JSON，
+# 不会出现"接口 404 被 SPA 壳页吞成 200"这类混淆。
+[[bin]]
+name = "xorevia"
+path = "src/main.rs"
+
+[lib]
+name = "xorevia_app_atlas"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-app-shared = { path = "../app-shared", default-features = false }
+# 独立版也要直接依赖门面：`serve()` 的签名里出现 `Runtime` / `Level` / `AppError`
+# 这些框架类型，共享层只负责装配，不重新导出它们。
+xorevia = { package = "xorevia-lite", path = "../../crates/xorevia-lite", default-features = false }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+# `-s reopen` 的进程级回调 `trigger_reopen` 住在 xorevia-core，门面未重新导出；
+# 它是 workspace 内部 crate（非第三方），故在此列为直接依赖。
+xorevia-core = { workspace = true }
+
+[features]
+# 与 app-shared / app 完全同一份 feature 表：三个发行版的裁剪口径必须一致，
+# 否则"某个能力在独立版里能开、在 web 管理版里开不了"会让文档说不清。
+default = [
+    "static-engine",
+    "cache-control",
+    "range",
+    "compress",
+    "cors",
+    "trace",
+    "rate-limit",
+    "metrics",
+    "reuseport",
+    "ws",
+    "sse",
+    "tls",
+    "panel",
+    "mcp",
+]
+
+static-engine = ["xorevia-app-shared/static-engine"]
+# 编译期把前端产物烘进二进制（仅内嵌版用；三份 feature 表逐字一致）
+embed-frontend = []
+cache-control = ["xorevia-app-shared/cache-control"]
+range = ["xorevia-app-shared/range"]
+compress = ["gzip", "brotli-algo", "xorevia-app-shared/compress"]
+gzip = ["xorevia-app-shared/gzip"]
+brotli-algo = ["xorevia-app-shared/brotli-algo"]
+cors = ["xorevia-app-shared/cors"]
+trace = ["xorevia-app-shared/trace"]
+metrics = ["xorevia-app-shared/metrics"]
+reuseport = ["xorevia-app-shared/reuseport"]
+rate-limit = ["xorevia-app-shared/rate-limit"]
+circuit-breaker = ["xorevia-app-shared/circuit-breaker"]
+ws = ["xorevia-app-shared/ws"]
+sse = ["xorevia-app-shared/sse"]
+tls = ["xorevia-app-shared/tls"]
+http2 = ["xorevia-app-shared/http2"]
+http3 = ["xorevia-app-shared/http3"]
+multipart = ["xorevia-app-shared/multipart"]
+# ---- nginx 对齐模块（三个发行版与共享层的 feature 表必须逐字一致）----
+# nginx.conf 语法翻译（可选）：只映射能落到真实旋钮的指令，其余启动期报错。
+# 不开时 `--nginx-conf` 明确报"未编译"，不静默忽略。
+nginx-conf = []
+# Caddyfile / Apache httpd.conf 子集翻译（与 nginx-conf 同口径）
+caddy-conf = []
+apache-conf = []
+access = ["xorevia-app-shared/access"]
+access-path = ["xorevia-app-shared/access-path"]
+access-dynamic = ["xorevia-app-shared/access-dynamic"]
+proxy = ["xorevia-app-shared/proxy"]
+proxy-tls-upstream = ["xorevia-app-shared/proxy-tls-upstream"]
+grpc = ["xorevia/grpc", "xorevia-app-shared/grpc"]
+grpc-tls-upstream = ["xorevia/grpc-tls-upstream", "xorevia-app-shared/grpc-tls-upstream"]
+# 邮件代理（xorevia-mail）：独立监听器，与 HTTP 服务同进程启动。
+# 与 nginx 一样是**编译期开关**（`--with-mail`）；默认发行版不带。
+# `mail-tls` 只打开 mail 侧的 STARTTLS 支持，不牵动 HTTP 的 `tls`。
+mail = ["xorevia/mail"]
+mail-tls = ["xorevia/mail-tls"]
+headers = ["xorevia-app-shared/headers"]
+rewrite = ["xorevia-app-shared/rewrite"]
+realip = ["xorevia-app-shared/realip"]
+limit-conn = ["xorevia-app-shared/limit-conn"]
+geo = ["xorevia-app-shared/geo"]
+error-page = ["xorevia-app-shared/error-page"]
+access-log = ["xorevia-app-shared/access-log"]
+vhost = ["xorevia-app-shared/vhost"]
+basic-auth = ["xorevia-app-shared/basic-auth"]
+gunzip = ["xorevia-app-shared/gunzip"]
+charset = ["xorevia-app-shared/charset"]
+split-clients = ["xorevia-app-shared/split-clients"]
+empty-gif = ["xorevia-app-shared/empty-gif"]
+addition = ["xorevia-app-shared/addition"]
+sub-filter = ["xorevia-app-shared/sub-filter"]
+# image-filter：与 sub-filter 同一转发口径（响应图片变换，逐字转发到共享层）
+image-filter = ["xorevia-app-shared/image-filter"]
+mirror = ["xorevia-app-shared/mirror"]
+auth-request = ["xorevia-app-shared/auth-request"]
+browser = ["xorevia-app-shared/browser"]
+secure-link = ["xorevia-app-shared/secure-link"]
+scgi = ["xorevia-app-shared/scgi"]
+uwsgi = ["xorevia-app-shared/uwsgi"]
+fastcgi = ["xorevia-app-shared/fastcgi"]
+userid = ["xorevia-app-shared/userid"]
+memcached = ["xorevia-app-shared/memcached"]
+ssi = ["xorevia-app-shared/ssi"]
+proxy-cache = ["xorevia-app-shared/proxy-cache"]
+geoip = ["xorevia-app-shared/geoip"]
+dav = ["xorevia-app-shared/dav"]
+referer = ["xorevia-app-shared/referer"]
+# 运维面板（/api/panel/**）：组件包 xorevia-panel，随 default 开启（配置可关）
+panel = ["xorevia-app-shared/panel"]
+# AI MCP 服务端：组件包 xorevia-mcp，随 default 开启（配置可关）
+mcp = ["xorevia-app-shared/mcp"]
+full = ["xorevia-app-shared/full"]
+# ---- 四层代理（nginx `--with-stream`）----
+# nginx 的 stream 是独立命名空间；这里同语义：默认不编译，配置里出现 [stream]
+# 而未开该 feature 时启动期明确报错（不静默忽略）。
+stream = ["xorevia/stream"]
+# 四层 TLS 终结会引入 rustls；只有 [stream.server.tls] 需要它。
+stream-tls = ["xorevia/stream-tls"]
+
+# 端到端测试用：在测试进程内起真实 HTTP/HTTP2 上游（不在发布依赖树里）。
+[dev-dependencies]
+xorevia-core = { workspace = true }
+xorevia-h2 = { workspace = true }
+bytes = { workspace = true }
+
+[lints]
+workspace = true

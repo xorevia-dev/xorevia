@@ -1,0 +1,109 @@
+[package]
+name = "xorevia-lite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 整合包 · Lite：只含协议内核 + 运行时 + 路由 + 处理器 + 中间件链，其余能力按需 opt-in"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_lite"
+path = "src/lib.rs"
+
+[dependencies]
+# 门面的 default-features 关掉：本包即"最小内核"
+# 继承根清单的 default-features = false：本包就是最小内核
+xorevia = { workspace = true }
+
+[features]
+default = []
+# 转发纪律：这里只允许出现**门面真实存在**的同名 feature。
+# 门面上的 `hot-reload` / `tls-reload`（无任何实现）、`gzip` / `brotli-algo`（等价于 `compress`
+# 的空别名）、`minimal`（空别名，真正的裁剪机制是 `default-features = false`）、
+# `precompress`（编译期没有判定点，预压缩是 `ServeDir::precompressed` 运行时开关）均已删除，
+# 本包不再转发——不要重新加回，理由见 `src/crates/xorevia/Cargo.toml` 的注释。
+# 每一项都转发到门面的同名 feature：静态资源
+static-engine = ["xorevia/static-engine"]
+cache-control = ["xorevia/cache-control"]
+range = ["xorevia/range"]
+compress = ["gzip", "brotli-algo", "xorevia/compress"]
+gzip = ["xorevia/gzip"]
+brotli-algo = ["xorevia/brotli-algo"]
+# 治理
+cors = ["xorevia/cors"]
+trace = ["xorevia/trace"]
+metrics = ["xorevia/metrics"]
+rate-limit = ["xorevia/rate-limit"]
+circuit-breaker = ["xorevia/circuit-breaker"]
+reuseport = ["xorevia/reuseport"]
+# 访问控制 / 反向代理
+access = ["xorevia/access"]
+access-path = ["xorevia/access-path"]
+access-dynamic = ["xorevia/access-dynamic"]
+proxy = ["xorevia/proxy"]
+proxy-tls-upstream = ["xorevia/proxy-tls-upstream"]
+# gRPC 反代（nginx 的 grpc_pass）：上游 HTTP/2 客户端在 xorevia-h2 内自研实现
+grpc = ["xorevia/grpc"]
+# grpcs:// 上游（TLS 上的 h2）
+grpc-tls-upstream = ["xorevia/grpc-tls-upstream"]
+# 邮件代理（nginx --with-mail）：`mail` 明文，`mail-tls` 追加 STARTTLS
+mail = ["xorevia/mail"]
+mail-tls = ["xorevia/mail-tls"]
+# 四层代理（nginx --with-stream）：`stream` 明文/透传，`stream-tls` 追加 TLS
+stream = ["xorevia/stream"]
+stream-tls = ["xorevia/stream-tls"]
+# 运维面板（/api/panel/**）：2026-11-11 从 app 装配层抽出的组件包
+panel = ["xorevia/panel"]
+# AI MCP 服务端：2026-11-12 新增
+mcp = ["xorevia/mcp"]
+# 响应头 / 客户端 IP / 键级并发
+headers = ["xorevia/headers"]
+rewrite = ["xorevia/rewrite"]
+realip = ["xorevia/realip"]
+limit-conn = ["xorevia/limit-conn"]
+# 2026-10-23 nginx 对齐批次：变量体系与四个消费方
+geo = ["xorevia/geo"]
+error-page = ["xorevia/error-page"]
+access-log = ["xorevia/access-log"]
+vhost = ["xorevia/vhost"]
+basic-auth = ["xorevia/basic-auth"]
+gunzip = ["xorevia/gunzip"]
+charset = ["xorevia/charset"]
+split-clients = ["xorevia/split-clients"]
+empty-gif = ["xorevia/empty-gif"]
+addition = ["xorevia/addition"]
+sub-filter = ["xorevia/sub-filter"]
+mirror = ["xorevia/mirror"]
+auth-request = ["xorevia/auth-request"]
+browser = ["xorevia/browser"]
+secure-link = ["xorevia/secure-link"]
+scgi = ["xorevia/scgi"]
+uwsgi = ["xorevia/uwsgi"]
+fastcgi = ["xorevia/fastcgi"]
+userid = ["xorevia/userid"]
+memcached = ["xorevia/memcached"]
+ssi = ["xorevia/ssi"]
+proxy-cache = ["xorevia/proxy-cache"]
+geoip = ["xorevia/geoip"]
+dav = ["xorevia/dav"]
+referer = ["xorevia/referer"]
+location = ["xorevia/location"]
+# 实时与安全
+ws = ["xorevia/ws"]
+sse = ["xorevia/sse"]
+tls = ["xorevia/tls"]
+http2 = ["xorevia/http2"]
+# HTTP/3 默认不编入（同 nginx 的 `--with-http_v3_module`）
+http3 = ["xorevia/http3"]
+multipart = ["xorevia/multipart"]
+# image_filter：纯 Rust 图像变换（image 依赖只住在 xorevia-image-filter 里）
+image-filter = ["xorevia/image-filter"]
+# 一键全开
+full = ["xorevia/full"]
+
+[lints]
+workspace = true

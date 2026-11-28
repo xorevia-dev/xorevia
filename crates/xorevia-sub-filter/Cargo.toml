@@ -1,0 +1,27 @@
+[package]
+name = "xorevia-sub-filter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：响应报体字符串替换（Nginx ngx_http_sub_filter_module 的等价物）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_sub_filter"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+# `sub_filter` 的匹配/替换串可含变量（nginx 同一口径），按请求求值
+xorevia-vars = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

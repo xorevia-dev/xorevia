@@ -1,0 +1,40 @@
+[package]
+name = "xorevia-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 的反向代理组件（全自研上游客户端：请求编码、响应解析、头改写、逐跳头清理与 Upgrade 隧道）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_proxy"
+path = "src/lib.rs"
+
+[features]
+# 默认只支持 http 上游；连 https 上游要显式打开（它会把 rustls 三件套带进依赖树）
+default = []
+tls-upstream = ["dep:rustls", "dep:tokio-rustls"]
+# `grpc_pass`：上游 HTTP/2 客户端（xorevia-h2 里自研实现），不引入第三方 h2/hpack
+grpc = ["dep:xorevia-h2"]
+
+[dependencies]
+xorevia-core = { workspace = true }
+# 代理错误详情走日志通道输出（对外只给摘要，见 error.rs From<ProxyError>）
+xorevia-telemetry = { workspace = true }
+# `proxy_set_header` 的值用 nginx 变量语法（$host / $scheme / $http_* …）
+xorevia-vars = { workspace = true }
+# 升级隧道（WebSocket）要拿连接层交出的 socket 通道
+xorevia-rt = { workspace = true }
+# gRPC 上游：复用 xorevia-h2 的帧层 / HPACK / 头部块重组
+xorevia-h2 = { workspace = true, optional = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[lints]
+workspace = true

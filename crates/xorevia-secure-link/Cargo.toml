@@ -1,0 +1,26 @@
+[package]
+name = "xorevia-secure-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：带过期时间的安全链接（默认 HMAC-SHA256，显式兼容 nginx MD5）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_secure_link"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-vars = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

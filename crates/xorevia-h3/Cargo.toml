@@ -1,0 +1,35 @@
+[package]
+name = "xorevia-h3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 的 HTTP/3 协议层（自研 QUIC/QPACK/HTTP/3，TLS 1.3 复用项目既有的 rustls 边界）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_h3"
+path = "src/lib.rs"
+
+[features]
+# 协议层（QUIC 包/帧/流/恢复、QPACK、HTTP/3）全部自研；
+# 不引入 quinn/h3/h2 等第三方协议实现。TLS 1.3 复用工作区既有的 rustls（与 xorevia-tls 同一边界）。
+default = []
+
+[dependencies]
+bytes = { workspace = true }
+# CID / Retry 令牌密钥改用操作系统 CSPRNG（getrandom 0.4），不再用"时间‖计数器"
+getrandom = { workspace = true }
+xorevia-core = { workspace = true }
+rustls = { workspace = true }
+
+[dev-dependencies]
+# 独立 SHA-2 实现的交叉验证基准（retry 令牌的 HMAC 正确性靠双实现互证）
+xorevia-secure-link = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

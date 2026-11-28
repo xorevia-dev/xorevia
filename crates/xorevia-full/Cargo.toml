@@ -1,0 +1,84 @@
+[package]
+name = "xorevia-full"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 整合包 · Full：Standard 之外再打开熔断、multipart、ACL、反代（含 grpc_pass）、响应头、realip、limit_conn、geo/map、error_page、access_log、vhost、basic_auth、gunzip、charset、split_clients、browser、secure_link、empty_gif、addition、sub_filter、mirror、auth_request 与 https/grpcs 上游"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_full"
+path = "src/lib.rs"
+
+[dependencies]
+# 只有一行 `pub use xorevia_lite::*`：能力全部由下面的 feature 列表在依赖声明处一次性打开，
+# 本包源码不直接用到任何第三方件（原先的 `serde_json` 是从未被引用的死依赖）。
+xorevia-lite = { workspace = true, features = [
+    "static-engine",
+    "cache-control",
+    "range",
+    "compress",
+    "cors",
+    "trace",
+    "rate-limit",
+    "metrics",
+    "reuseport",
+    "ws",
+    "sse",
+    "tls",
+    "http2",
+    "circuit-breaker",
+    "multipart",
+    "access-path",
+    "access-dynamic",
+    "proxy",
+    "proxy-tls-upstream",
+    "grpc",
+    "grpc-tls-upstream",
+    "mail-tls",
+    "stream",
+    "headers",
+    "rewrite",
+    "realip",
+    "limit-conn",
+    # 2026-10-23 nginx 对齐批次：变量体系与四个消费方
+    "geo",
+    "error-page",
+    "access-log",
+    "vhost",
+    "basic-auth",
+    "gunzip",
+    "charset",
+    "split-clients",
+    "empty-gif",
+    "addition",
+    "sub-filter",
+    "mirror",
+    "auth-request",
+    "browser",
+    "secure-link",
+    "scgi",
+    "uwsgi",
+    "fastcgi",
+    "userid",
+    "memcached",
+    "ssi",
+    "proxy-cache",
+    "geoip",
+    "dav",
+    "referer",
+    "location",
+    "image-filter",
+    "panel",
+    "mcp",
+] }
+
+[features]
+default = []
+
+[lints]
+workspace = true

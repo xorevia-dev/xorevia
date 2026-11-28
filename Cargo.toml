@@ -1,0 +1,201 @@
+[workspace]
+resolver = "2"
+# `crates/*` 通配：按组件切出的每个 crate 自动进工作区，不需要逐个登记。
+# 三个业务 crate 统一住在 `apps/`（它们不是"组件"，而是同一套业务的进程形态与装配层）：
+#   app-atlas  = 独立版（默认/主项目）：单二进制，像 nginx 一样起进程；默认纯 API，
+#                     config.toml 打开 [static]/[panel] 即托管前端产物与面板
+#                     （2026-11-11 合并了原 web 管理版 `app`，不再是独立 crate）
+#   app-shared      = 两个发行版共享的装配与业务代码（路由/中间件/状态只此一份）
+#   app-lyra       = 内嵌版：被宿主程序链接，无 bin、无 runtime、无信号处理
+members = ["crates/*", "apps/app-shared", "apps/app-atlas", "apps/app-lyra"]
+# 默认发行版 = 独立版：裸跑 `cargo run` 起的是那个像 nginx 一样的单二进制。
+default-members = ["apps/app-atlas"]
+# 默认发行版 = 独立版：在工作区根 `src/` 裸跑 `cargo run` / `cargo build` / `cargo test` 只作用于它；
+# 全工作区命令必须显式加 `--workspace`（或 `-p <package>`），否则测不到框架与其它发行版。
+# 纯框架工作区：裸跑 cargo test 覆盖全部组件 crate
+
+[workspace.package]
+version = "0.0.1-alpha.2"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+homepage = "https://www.xorevia.net"
+# 每个 crate 在发布时都要带仓库根的 LICENSE 与 README。`readme` **不能**放这里：
+# 它是相对各 crate 清单目录解析的。工作区根就是仓库根，`crates/*` 与 `apps/*` 的清单
+# 目录距仓库根两层，各自写 `../../README.md`（2026-11-28 修正：原 `../../../README.md`
+# 指向了仓库外，`cargo publish` 直接报 "readme ... does not appear to exist"）。
+# repository 暂留空：公开仓库地址尚未作为发布元数据确认；homepage 使用项目域名。
+keywords = ["http", "web", "framework", "server", "async"]
+categories = ["web-programming::http-server"]
+
+# 全工作区统一硬约束：任何组件 crate 都不得出现 unsafe，也不必各自重复声明
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+needless_return = "allow"
+# rustc/clippy 1.100 新增（及历史上未收敛）的**纯写法偏好**：不改语义，
+# 逐处改写却会动到 SHA/MD5/bcrypt/AES、QUIC 帧解析等密码学与协议热路径，
+# 风格收益远小于回归风险。集中登记为 allow 而不是到处撒 `#[allow]`；
+# `-D warnings` 门禁仍然覆盖其余全部 lint（unsafe_code 等硬约束不变）。
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
+explicit_auto_deref = "allow"
+explicit_counter_loop = "allow"
+manual_range_contains = "allow"
+needless_range_loop = "allow"
+question_mark = "allow"
+type_complexity = "allow"
+useless_borrows_in_formatting = "allow"
+# clippy 1.100 的 `missing_const_for_thread_local` 在两个现场**误报**：
+# `util/buf.rs:15` 与 `util/clock.rs:97` 的初始化器本来就已经是 `const { … }`
+# （`const` 形式从 Rust 1.59 起就支持），lint 仍然报"可以改成 const"。
+# 已经满足它的要求，没有可改的东西；登记为 allow 而不是加 `#[allow]`。
+# 升级 clippy 后应重新确认并删掉这一行（复核方法：`cargo clippy -p xorevia-core`）。
+missing_const_for_thread_local = "allow"
+
+# 依赖版本一律在这里登记（`cargo add` 取值，不要凭记忆写版本号）；
+# 组件 crate 用 `workspace = true` 继承，feature 归各自 manifest。
+[workspace.dependencies]
+# 门面：默认特性关掉，能力由三个整合包（lite/standard/full）决定。
+# xorevia-standard / xorevia-full 是工作区成员（crates/*），不是任何 crate 的依赖，
+# 所以不登记进 [workspace.dependencies]（登记了会报 unused workspace dependency）
+xorevia = { path = "crates/xorevia", version = "0.0.1-alpha.2", default-features = false }
+xorevia-lite = { path = "crates/xorevia-lite", version = "0.0.1-alpha.2" }
+# 组件 crate 随切分逐个登记（path 依赖不存在会让工作区解析失败）
+xorevia-core = { path = "crates/xorevia-core", version = "0.0.1-alpha.2" }
+xorevia-telemetry = { path = "crates/xorevia-telemetry", version = "0.0.1-alpha.2" }
+xorevia-middleware = { path = "crates/xorevia-middleware", version = "0.0.1-alpha.2" }
+xorevia-trace = { path = "crates/xorevia-trace", version = "0.0.1-alpha.2" }
+xorevia-compress = { path = "crates/xorevia-compress", version = "0.0.1-alpha.2", default-features = false }
+xorevia-cors = { path = "crates/xorevia-cors", version = "0.0.1-alpha.2" }
+xorevia-ratelimit = { path = "crates/xorevia-ratelimit", version = "0.0.1-alpha.2" }
+xorevia-guard = { path = "crates/xorevia-guard", version = "0.0.1-alpha.2" }
+xorevia-secure = { path = "crates/xorevia-secure", version = "0.0.1-alpha.2" }
+xorevia-breaker = { path = "crates/xorevia-breaker", version = "0.0.1-alpha.2" }
+xorevia-handler = { path = "crates/xorevia-handler", version = "0.0.1-alpha.2" }
+xorevia-multipart = { path = "crates/xorevia-multipart", version = "0.0.1-alpha.2" }
+xorevia-router = { path = "crates/xorevia-router", version = "0.0.1-alpha.2" }
+xorevia-tls = { path = "crates/xorevia-tls", version = "0.0.1-alpha.2" }
+xorevia-h2 = { path = "crates/xorevia-h2", version = "0.0.1-alpha.2" }
+xorevia-h3 = { path = "crates/xorevia-h3", version = "0.0.1-alpha.2" }
+xorevia-sse = { path = "crates/xorevia-sse", version = "0.0.1-alpha.2" }
+xorevia-rt = { path = "crates/xorevia-rt", version = "0.0.1-alpha.2" }
+xorevia-ws = { path = "crates/xorevia-ws", version = "0.0.1-alpha.2" }
+xorevia-static = { path = "crates/xorevia-static", version = "0.0.1-alpha.2" }
+# 访问控制：门面只按 feature 逐层打开（IP-only 是 `access` 的基线）
+xorevia-acl = { path = "crates/xorevia-acl", version = "0.0.1-alpha.2", default-features = false }
+# 变量求值与 geo/map 查表（Nginx 变量体系的代码化等价物）
+xorevia-vars = { path = "crates/xorevia-vars", version = "0.0.1-alpha.2" }
+xorevia-geo = { path = "crates/xorevia-geo", version = "0.0.1-alpha.2" }
+xorevia-errors = { path = "crates/xorevia-errors", version = "0.0.1-alpha.2" }
+xorevia-accesslog = { path = "crates/xorevia-accesslog", version = "0.0.1-alpha.2" }
+xorevia-vhost = { path = "crates/xorevia-vhost", version = "0.0.1-alpha.2" }
+xorevia-basic-auth = { path = "crates/xorevia-basic-auth", version = "0.0.1-alpha.2" }
+xorevia-proxy = { path = "crates/xorevia-proxy", version = "0.0.1-alpha.2" }
+# 邮件代理（POP3 / IMAP / SMTP）：协议内核自研，协议默认全开，TLS 由 `tls` feature 决定
+xorevia-mail = { path = "crates/xorevia-mail", version = "0.0.1-alpha.2" }
+xorevia-headers = { path = "crates/xorevia-headers", version = "0.0.1-alpha.2" }
+xorevia-rewrite = { path = "crates/xorevia-rewrite", version = "0.0.1-alpha.2" }
+xorevia-realip = { path = "crates/xorevia-realip", version = "0.0.1-alpha.2" }
+xorevia-gunzip = { path = "crates/xorevia-gunzip", version = "0.0.1-alpha.2", default-features = false }
+xorevia-charset = { path = "crates/xorevia-charset", version = "0.0.1-alpha.2" }
+xorevia-split-clients = { path = "crates/xorevia-split-clients", version = "0.0.1-alpha.2" }
+xorevia-empty-gif = { path = "crates/xorevia-empty-gif", version = "0.0.1-alpha.2" }
+xorevia-addition = { path = "crates/xorevia-addition", version = "0.0.1-alpha.2" }
+xorevia-sub-filter = { path = "crates/xorevia-sub-filter", version = "0.0.1-alpha.2" }
+xorevia-mirror = { path = "crates/xorevia-mirror", version = "0.0.1-alpha.2" }
+xorevia-auth-request = { path = "crates/xorevia-auth-request", version = "0.0.1-alpha.2" }
+xorevia-browser = { path = "crates/xorevia-browser", version = "0.0.1-alpha.2" }
+xorevia-secure-link = { path = "crates/xorevia-secure-link", version = "0.0.1-alpha.2" }
+xorevia-referer = { path = "crates/xorevia-referer", version = "0.0.1-alpha.2" }
+xorevia-regex = { path = "crates/xorevia-regex", version = "0.0.1-alpha.2" }
+xorevia-location = { path = "crates/xorevia-location", version = "0.0.1-alpha.2" }
+xorevia-gateway = { path = "crates/xorevia-gateway", version = "0.0.1-alpha.2", default-features = false }
+xorevia-userid = { path = "crates/xorevia-userid", version = "0.0.1-alpha.2" }
+xorevia-ssi = { path = "crates/xorevia-ssi", version = "0.0.1-alpha.2" }
+xorevia-proxy-cache = { path = "crates/xorevia-proxy-cache", version = "0.0.1-alpha.2" }
+# 运维面板(/api/panel/**,system/monitor/sites/files + 回环闸门):2026-11-11 发行版合并时抽出
+xorevia-panel = { path = "crates/xorevia-panel", version = "0.0.1-alpha.2" }
+# AI MCP 服务端(Model Context Protocol,Streamable HTTP,零第三方 SDK):2026-11-12 新增
+xorevia-mcp = { path = "crates/xorevia-mcp", version = "0.0.1-alpha.2" }
+xorevia-geoip = { path = "crates/xorevia-geoip", version = "0.0.1-alpha.2" }
+xorevia-dav = { path = "crates/xorevia-dav", version = "0.0.1-alpha.2" }
+# 四层（nginx stream）组件：TCP/UDP 代理、upstream 均衡、proxy_protocol、ssl_preread
+xorevia-stream = { path = "crates/xorevia-stream", version = "0.0.1-alpha.2" }
+# image_filter：纯 Rust 图像变换中间件（用户 2026-11-07 放行 image 依赖）
+xorevia-image-filter = { path = "crates/xorevia-image-filter", version = "0.0.1-alpha.2" }
+# 自研 ACME 客户端：签名用 ring（已随 rustls 进依赖树），不引入第三方 HTTP 库
+xorevia-acme = { path = "crates/xorevia-acme", version = "0.0.1-alpha.2", default-features = false }
+ring = { version = "0.17", default-features = false, features = ["std"] }
+
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "io-util",
+    "io-std",
+    "signal",
+    "macros",
+    "sync",
+    "fs",
+] }
+bytes = "1"
+toml = "1"   # 独立版是唯一允许读配置文件的进程形态
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# ---- 组件专属（除 `socket2` 外均为可选依赖，关闭时不进依赖树）----
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
+# 字符集转换表（纯 Rust；只用于 charset 模块的重编码侧）
+encoding_rs = "0.8"
+sha1 = { version = "0.11" }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "logging",
+    "std",
+    "tls12",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "logging",
+    "tls12",
+] }
+# OCSP 响应验签复用 rustls 自家的 X.509 校验库。它**已经**是 rustls 的传递依赖
+# （`Cargo.lock` 里就锁着同一份），这里显式登记只是让 `xorevia-tls` 能直接调用
+# `EndEntityCert::verify_signature` / `anchor_from_trusted_cert` / `KeyUsage`：
+# rustls 没有 re-export 这三个符号，而 `DigitallySignedStruct` 的构造函数是
+# `pub(crate)`，外部无法走 TLS 握手那条验签入口。
+# 不是第三方协议实现 —— 它由 rustls 项目自己维护，版本随 rustls 0.23 走。
+rustls-webpki = { version = "0.103", default-features = false, features = [
+    "ring",
+    "std",
+] }
+socket2 = { version = "0.6", features = ["all"] }
+getrandom = { version = "0.4", features = ["std"] }
+# 面板账号与会话的持久化（rusqlite bundled：SQLite 编进二进制，静态 musl 产物不依赖系统库）
+rusqlite = "0.43.0"
+multer = { version = "3", features = ["tokio", "tokio-io"] }
+# image_filter：纯 Rust 图像编解码（用户 2026-11-07 批准放行，见 agent/交接-2026-11-09.md §5.1）
+# 只开本模块实际用到的四种格式，避免把整个解码矩阵拖进依赖树。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+# 框架内核：单测在 lib 内部，release 优化统一在此
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"        # 保留 catch_panic / 任务级 panic 隔离能力
+strip = "debuginfo"
+debug = 1
+
+[profile.bench]
+inherits = "release"
+debug = true
+strip = false
+
+[profile.dev]
+opt-level = 0

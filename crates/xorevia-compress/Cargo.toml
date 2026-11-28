@@ -1,0 +1,33 @@
+[package]
+name = "xorevia-compress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：gzip / brotli 响应压缩与算法协商"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_compress"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+bytes = { workspace = true }
+flate2 = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+default = ["gzip", "brotli-algo"]
+# gzip 与 deflate 共用 flate2，作为同一个可选编码族裁剪。
+gzip = ["dep:flate2"]
+brotli-algo = ["dep:brotli"]
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "xorevia-trace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：请求 ID、访问日志与慢请求告警"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_trace"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-telemetry = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+[lints]
+workspace = true
+
+[features]
+# 打开后本 crate 的指标断言测试参与编译（真实实现来自 xorevia-telemetry）
+metrics = ["xorevia-telemetry/metrics"]

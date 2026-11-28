@@ -1,0 +1,41 @@
+[package]
+name = "xorevia-panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件:运维面板(/api/panel/**,system/monitor/sites/files + 回环闸门)"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_panel"
+path = "src/lib.rs"
+
+[dependencies]
+# 组件层依赖红线:只依赖内核与机制 crate,不依赖门面、不依赖 app 装配层。
+# 面板端点不读业务状态(站点库是进程级单例),因此 `router::<S>()` 对任意状态泛型,
+# app 层、内嵌宿主都能直接挂(AGENTS.md §1 依赖方向)。
+# 例外先例(xorevia-browser/geoip -> vars、xorevia-cli -> acme):能力 crate 之间
+# 可以单向依赖,只要没有环。这里依赖 basic-auth 是为了复用同一份自研 bcrypt
+# (口令哈希与 auth_basic 的 `$2y$` 同一套字节,分成两份实现迟早会漂移)。
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-router = { workspace = true }
+xorevia-handler = { workspace = true }
+xorevia-telemetry = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# 采样循环(spawn_sampler)与 #[tokio::test] 需要 runtime/macros/time。
+tokio = { workspace = true }
+# 面板账号与会话的持久化(rusqlite bundled:SQLite 编进二进制,静态 musl 产物不依赖系统库)
+rusqlite = { workspace = true, features = ["bundled"] }
+# 口令哈希复用 basic-auth 里自研的 bcrypt(与 htpasswd 同一实现)
+xorevia-basic-auth = { workspace = true }
+# 会话令牌与 bcrypt salt 的系统随机源
+getrandom.workspace = true
+
+[lints]
+workspace = true

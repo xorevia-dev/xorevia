@@ -1,0 +1,23 @@
+name: CI
+
+# core 自含（frontend e2e 读仓库内 frontend/web），无需并列仓库。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (default features)
+        run: cargo test --workspace
+      - name: Test (all features)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --all-features

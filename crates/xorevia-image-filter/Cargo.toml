@@ -1,0 +1,29 @@
+[package]
+name = "xorevia-image-filter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：响应图片变换（Nginx image_filter 的等价物）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_image_filter"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+# 纯 Rust 图像编解码；只开 png/jpeg/gif/webp 四种（根 workspace.dependencies 已登记特征）。
+image = { workspace = true }
+# 报体是 Bytes：定长字节需要零拷贝取出/回填。
+bytes = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

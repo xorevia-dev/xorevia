@@ -1,0 +1,34 @@
+[package]
+name = "xorevia-gunzip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：响应解压（Nginx ngx_http_gunzip_module 的等价物：客户端不接受 gzip 时解压上游表示）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_gunzip"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-telemetry = { workspace = true }
+flate2 = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+
+[features]
+default = ["gzip", "brotli-algo"]
+# gzip 与 deflate 共用 flate2；单独启用时保留两种解码能力。
+gzip = ["dep:flate2"]
+brotli-algo = ["dep:brotli"]
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

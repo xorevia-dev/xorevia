@@ -1,0 +1,351 @@
+[package]
+name = "xorevia"
+version = "0.0.1-alpha.2"
+edition = "2024"
+rust-version = "1.97"
+description = "自研 HTTP 内核的高性能 Rust Web 开发框架：/ 托管前端静态资源，/api 为后端预留接口"
+license = "MIT"
+homepage = "https://www.xorevia.net"
+readme = "../../README.md"
+keywords = ["web", "http", "framework", "server", "static"]
+categories = ["web-programming::http-server"]
+
+[lib]
+name = "xorevia"
+path = "src/lib.rs"
+
+# 内核基准：自管计时（不引入 criterion，保持依赖最小）
+[[bench]]
+name = "http_kernel"
+harness = false
+
+[dependencies]
+# ---- 已切出的组件 crate ----
+xorevia-core = { workspace = true }
+xorevia-telemetry = { workspace = true }
+xorevia-rt = { workspace = true }
+xorevia-ws = { workspace = true, optional = true }
+xorevia-static = { workspace = true, optional = true }
+xorevia-middleware = { workspace = true }
+xorevia-guard = { workspace = true }
+xorevia-secure = { workspace = true }
+xorevia-trace = { workspace = true, optional = true }
+xorevia-compress = { workspace = true, optional = true }
+xorevia-cors = { workspace = true, optional = true }
+xorevia-ratelimit = { workspace = true, optional = true }
+xorevia-breaker = { workspace = true, optional = true }
+xorevia-acl = { workspace = true, optional = true }
+xorevia-proxy = { workspace = true, optional = true }
+xorevia-headers = { workspace = true, optional = true }
+xorevia-rewrite = { workspace = true, optional = true }
+xorevia-realip = { workspace = true, optional = true }
+xorevia-vars = { workspace = true }
+xorevia-geo = { workspace = true, optional = true }
+xorevia-errors = { workspace = true, optional = true }
+xorevia-accesslog = { workspace = true, optional = true }
+xorevia-basic-auth = { workspace = true, optional = true }
+xorevia-vhost = { workspace = true, optional = true }
+xorevia-gunzip = { workspace = true, optional = true }
+xorevia-charset = { workspace = true, optional = true }
+xorevia-split-clients = { workspace = true, optional = true }
+xorevia-empty-gif = { workspace = true, optional = true }
+xorevia-addition = { workspace = true, optional = true }
+xorevia-sub-filter = { workspace = true, optional = true }
+xorevia-mirror = { workspace = true, optional = true }
+xorevia-auth-request = { workspace = true, optional = true }
+xorevia-browser = { workspace = true, optional = true }
+xorevia-secure-link = { workspace = true, optional = true }
+xorevia-referer = { workspace = true, optional = true }
+# `location` 匹配算法（精确 / 最长前缀 / ^~ / 正则）
+xorevia-location = { workspace = true, optional = true }
+# 正则引擎：`rewrite` / `server_name ~` / `map ~` / `location ~` 的共同基础。
+# 零第三方依赖，所以常开（关掉它等于让上面几项的能力缺口静默扩大）。
+xorevia-regex = { workspace = true }
+xorevia-gateway = { workspace = true, optional = true }
+# 邮件代理：独立协议栈，不依赖 HTTP / proxy 组件
+xorevia-mail = { workspace = true, optional = true }
+# 四层代理（nginx stream 等价物）：独立监听器，不依赖 HTTP 组件
+xorevia-stream = { workspace = true, optional = true }
+# 运维面板(/api/panel/**):2026-11-11 发行版合并时从 app 装配层抽出的组件包
+xorevia-panel = { workspace = true, optional = true }
+# AI MCP 服务端(Model Context Protocol):2026-11-12 新增
+xorevia-mcp = { workspace = true, optional = true }
+xorevia-userid = { workspace = true, optional = true }
+xorevia-ssi = { workspace = true, optional = true }
+xorevia-proxy-cache = { workspace = true, optional = true }
+xorevia-geoip = { workspace = true, optional = true }
+xorevia-dav = { workspace = true, optional = true }
+xorevia-image-filter = { workspace = true, optional = true }
+xorevia-acme = { workspace = true, optional = true }
+
+# ---- 基线依赖：运行时 + 序列化 + 缓冲 + 扫描，协议层零第三方 HTTP 依赖 ----
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "io-util",
+    "io-std",
+    "signal",
+    "macros",
+    "sync",
+    "fs",
+] }
+bytes = "1"
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# ---- 组件 crate：非可选的三个总在树里；其余按 feature 挂入 ----
+# 能力型第三方依赖一律只住在组件 crate 里，门面不直接挂（§4-2/§4-5）：
+# 历史上这里挂过 `notify`，只为撑起 `hot-reload` / `tls-reload` 两个**没有任何实现**的开关，
+# 已随那两个 feature 一起删除——门面不留"能编出来但什么都不做"的可选依赖。
+xorevia-handler = { workspace = true }
+xorevia-router = { workspace = true }
+xorevia-multipart = { workspace = true, optional = true }
+xorevia-tls = { workspace = true, optional = true }
+xorevia-sse = { workspace = true, optional = true }
+
+[dev-dependencies]
+# gunzip e2e 需要自己压一份 gzip 响应（服务端解压实现在 xorevia-gunzip）
+flate2 = { workspace = true }
+# tls_e2e 需要自己当 TLS 客户端（服务端实现已在 xorevia-tls，不因此进入正常依赖树）
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[features]
+# 默认开启第一版全部能力；`default-features = false` 可裁剪至最小内核
+default = [
+    "static-engine",
+    "cache-control",
+    "range",
+    "compress",
+    "cors",
+    "trace",
+    "rate-limit",
+    "metrics",
+    "reuseport",
+    "ws",
+    "sse",
+    "tls",
+    "http2",
+]
+
+# 这里曾经有 `minimal = []`：Cargo 的 feature 只能"加"不能"减"，空别名无法关掉 default 里的
+# 任何东西，真正的裁剪机制始终是 `default-features = false`。留着它的唯一效果是让人以为
+# `--features minimal` 能得到最小内核（实际得到的是全功能），所以删除，不再提供假开关。
+
+# ---- 静态资源引擎（分层依赖 static-engine）----
+# 注意：能力必须**转发进组件 crate**，否则 xorevia-static 的压缩/缓存头路径编译不进来
+# （历史上 static-engine 门面 feature 从未打开过 xorevia-static/compress，动态压缩是死代码）。
+static-engine = ["dep:xorevia-static"]
+cache-control = ["static-engine", "xorevia-static/cache-control"]
+range = ["static-engine", "xorevia-static/range"]
+# `precompress` 已删除：全工作区没有一处 `#[cfg(feature = "precompress")]`，它只是
+# `["static-engine", "compress"]` 的别名，而预压缩变体（原样发送磁盘上的 .br/.gz）
+# 从来不需要编码器，是 xorevia-static 的**运行时**开关（`ServeDir::precompressed`，默认开）。
+# 把它挂在 Cargo 上并写进 `/api/info` 等于对外宣告一个编译期根本不存在的维度。
+
+# ---- 压缩 ----
+# `gzip` / `brotli-algo` 曾作为假开关被删除（开与不开结果完全相同），现已按
+# 14 §6.1/§6.3 记下的复活条件**做实并重新引入**：两者都是真实裁剪维度，同时转发进
+# `xorevia-compress` / `xorevia-static` / `xorevia-gunzip`，协商集合与编码实现都按编译进来的
+# 算法收窄；`compress` 只是它们的兼容聚合。
+# 这段注释过去写着"已删除、要做实需三步"，与下面 155-166 行的真实定义自相矛盾
+# （2026-11-09 修正）。历史理由见 13 C-28 与 14 §6.1；仍然删除的是
+# `hot-reload` / `tls-reload` / `precompress` / `minimal` 四个。
+compress = ["gzip", "brotli-algo"]
+gzip = [
+    "dep:xorevia-compress",
+    "xorevia-compress/gzip",
+    "xorevia-static?/gzip",
+    "xorevia-gunzip?/gzip",
+]
+brotli-algo = [
+    "dep:xorevia-compress",
+    "xorevia-compress/brotli-algo",
+    "xorevia-static?/brotli-algo",
+    "xorevia-gunzip?/brotli-algo",
+]
+
+# ---- 高可用治理 ----
+rate-limit = ["dep:xorevia-ratelimit"]
+circuit-breaker = ["dep:xorevia-breaker"]
+cors = ["dep:xorevia-cors"]
+trace = ["dep:xorevia-trace"]
+metrics = ["xorevia-telemetry/metrics", "xorevia-trace?/metrics"]
+# 多监听套接字（SO_REUSEPORT，仅 Unix 生效；`/api/info` 在非 Unix 不会宣告它）
+reuseport = ["xorevia-rt/reuseport"]
+
+# ---- 实时能力 ----
+ws = ["dep:xorevia-ws"]
+sse = ["dep:xorevia-sse"]
+
+# ---- TLS / HTTPS ----
+# `tls-reload`（证书热更新）与 `hot-reload`（配置/静态目录热更新）已删除：
+# 全工作区没有一个 `#[cfg(feature = "hot-reload")]` 判定点，`notify` 也没有被 import 过一次；
+# 而 `ServerConfig` 在 `xorevia-rt` 里被 `Arc::new` 冻结、`Server::run` 消费 `self`，
+# 根本没有可下发新配置的通路——开关存在即是对 `/api/info` 使用者的撒谎。
+tls = ["dep:xorevia-tls", "xorevia-rt/tls"]
+
+# ---- HTTP/2 ----
+# 编译期把协议层挂进 xorevia-rt；**运行时仍需** `ServerConfig::http2 = true`（对应 nginx 的
+# `http2 on`）。TLS 端点还需 `TlsConfig::alpn(Alpn::Http11AndH2)` 才会宣告 h2。
+http2 = ["xorevia-rt/h2"]
+
+# ---- HTTP/3（QUIC）----
+# 与 nginx 的 `--with-http_v3_module` 同取向：**默认不编入**（v3 仍是首版实现）。
+# 打开后仍需运行时 `ServerConfig::with_http3(..)` + TLS 证书；QUIC 强制 TLS 1.3，
+# 明文端点不会绑定 UDP。ALPN 由 `TlsAcceptor::quic_config()` 单独收窄为 `h3`。
+http3 = ["xorevia-rt/h3"]
+
+# ---- 访问控制（xorevia-acl，三层递进）----
+# `access` 只含 IP/CIDR 名单；路径/头部规则与动态名单各由独立 feature 挂入，
+# 避免“只想按 IP 拦一下”也把动态封禁表编进二进制。
+access = ["dep:xorevia-acl"]
+access-path = ["access", "xorevia-acl/path-rules"]
+access-dynamic = ["access", "xorevia-acl/dynamic-list"]
+
+# ---- 反向代理（xorevia-proxy，自研上游客户端）----
+proxy = ["dep:xorevia-proxy"]
+# https 上游会把 rustls 三件套带进代理组件；默认只支持明文上游
+proxy-tls-upstream = ["proxy", "xorevia-proxy/tls-upstream"]
+# gRPC 反代（grpc_pass）：xorevia-h2 里的自研上游 HTTP/2 客户端
+grpc = ["proxy", "xorevia-proxy/grpc"]
+# grpcs:// 上游（TLS 上的 h2）；与 proxy-tls-upstream 共用 rustls
+grpc-tls-upstream = ["grpc", "xorevia-proxy/tls-upstream"]
+
+# ---- 邮件代理（xorevia-mail：POP3 / IMAP / SMTP）----
+# nginx 的 mail 是编译期开关（`--with-mail`）；这里同语义。
+# 协议显式转发，避免依赖 xorevia-mail 的 default 集合被上游改动时静默缩水。
+mail = ["dep:xorevia-mail", "xorevia-mail/smtp", "xorevia-mail/pop3", "xorevia-mail/imap"]
+# STARTTLS 会把 rustls 带进 mail 组件；`mail` 本身只做明文/纯转发
+mail-tls = ["mail", "xorevia-mail/tls"]
+
+# ---- 四层代理（xorevia-stream：nginx stream 的 TCP/UDP 代理）----
+# nginx 的 stream 是独立命名空间（`--with-stream`），这里同语义：与 HTTP 服务互不依赖。
+stream = ["dep:xorevia-stream"]
+# 四层 TLS 终结/透传会把 rustls 带进 stream 组件
+stream-tls = ["stream", "xorevia-stream/tls"]
+
+# ---- 响应头模块（add_header / expires）----
+headers = ["dep:xorevia-headers"]
+rewrite = ["dep:xorevia-rewrite"]
+
+# ---- 客户端真实 IP 还原（可信代理；set_real_ip_from）----
+realip = ["dep:xorevia-realip"]
+
+# ---- 键级并发限制（limit_conn）----
+limit-conn = ["xorevia-guard/limit-conn"]
+
+# ---- Nginx 变量体系（geo / map / error_page / access_log / server_name 的共同基础）----
+# xorevia-vars 不是可选的：它是上面几项的数据源，且本身零第三方依赖（只依赖 xorevia-core）。
+# ---- 访问控制查表（geo / map）----
+geo = ["dep:xorevia-geo"]
+# ---- 错误页定制（error_page）----
+error-page = ["dep:xorevia-errors"]
+# ---- 可配置访问日志（log_format / access_log）----
+access-log = ["dep:xorevia-accesslog"]
+# ---- 按 Host 分发虚拟主机（server_name）----
+vhost = ["dep:xorevia-vhost"]
+
+# ---- HTTP Basic 认证（auth_basic / auth_basic_user_file）----
+basic-auth = ["dep:xorevia-basic-auth"]
+# ---- 响应解压（gunzip）：客户端不接受 gzip 时解压上游表示 ----
+# 默认按 nginx gunzip 语义解 gzip/deflate；brotli-algo 会追加 br 解码。
+gunzip = ["dep:xorevia-gunzip", "xorevia-gunzip/gzip"]
+# ---- 响应字符集声明（charset，只加声明、不做重编码）----
+charset = ["dep:xorevia-charset"]
+# ---- 确定性分流（split_clients，MurmurHash2 口径）----
+split-clients = ["dep:xorevia-split-clients"]
+# ---- 1×1 透明 GIF（empty_gif）----
+empty-gif = ["dep:xorevia-empty-gif"]
+# ---- 报体前后追加（addition）----
+addition = ["dep:xorevia-addition"]
+# ---- 报体字符串替换（sub_filter）----
+sub-filter = ["dep:xorevia-sub-filter"]
+# ---- 请求镜像（mirror）----
+mirror = ["dep:xorevia-mirror"]
+# ---- 子请求鉴权（auth_request）----
+auth-request = ["dep:xorevia-auth-request"]
+# ---- User-Agent 浏览器分类变量（browser）----
+browser = ["dep:xorevia-browser"]
+# ---- 安全下载链接（secure_link / secure_link_md5）----
+secure-link = ["dep:xorevia-secure-link"]
+# ---- 防盗链（valid_referers，含 $invalid_referer）----
+referer = ["dep:xorevia-referer"]
+# ---- nginx location 匹配算法（精确 / 最长前缀 / ^~ / 正则）----
+location = ["dep:xorevia-location"]
+# ---- 运维面板（/api/panel/**，system/monitor/sites/files）----
+# 2026-11-11 发行版合并时从 app 装配层抽出的组件包；默认发行版随 default 开启，门面默认关。
+panel = ["dep:xorevia-panel"]
+# ---- AI MCP 服务端（Model Context Protocol，Streamable HTTP）----
+mcp = ["dep:xorevia-mcp"]
+# ---- CGI 网关（SCGI / uWSGI）----
+scgi = ["dep:xorevia-gateway", "xorevia-gateway/scgi"]
+uwsgi = ["dep:xorevia-gateway", "xorevia-gateway/uwsgi"]
+fastcgi = ["dep:xorevia-gateway", "xorevia-gateway/fastcgi"]
+userid = ["dep:xorevia-userid"]
+memcached = ["dep:xorevia-gateway", "xorevia-gateway/memcached"]
+ssi = ["dep:xorevia-ssi"]
+proxy-cache = ["dep:xorevia-proxy-cache"]
+geoip = ["dep:xorevia-geoip"]
+dav = ["dep:xorevia-dav"]
+# ---- 其它可选 ----
+multipart = ["dep:xorevia-multipart"]
+# image_filter：纯 Rust 图像变换（image crate 只住在这个组件里）
+image-filter = ["dep:xorevia-image-filter"]
+# 自研 ACME 客户端（DNS-01 / HTTP-01 / TLS-ALPN-01 / 自定义头验证）
+acme = ["dep:xorevia-acme"]
+
+full = [
+    "default",
+    "circuit-breaker",
+    "multipart",
+    "access-path",
+    "access-dynamic",
+    "proxy",
+    "grpc",
+    "mail-tls",
+    "stream",
+    "headers",
+    "rewrite",
+    "realip",
+    "limit-conn",
+    # 2026-10-23 nginx 对齐批次
+    "geo",
+    "error-page",
+    "access-log",
+    "vhost",
+    "basic-auth",
+    # 2026-10-24 第二批
+    "gunzip",
+    "charset",
+    "split-clients",
+    "empty-gif",
+    "addition",
+    "sub-filter",
+    "mirror",
+    "auth-request",
+    "browser",
+    "secure-link",
+    "scgi",
+    "uwsgi",
+    "fastcgi",
+    "userid",
+    "memcached",
+    "ssi",
+    "proxy-cache",
+    "geoip",
+    "dav",
+    "referer",
+    "location",
+    "image-filter",
+    "panel",
+    "mcp",
+]
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+needless_return = "allow"

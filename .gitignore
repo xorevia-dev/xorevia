@@ -1,0 +1,46 @@
+# 构建产物：独立 Cargo 工作区（target/ 一律不入库）
+**/target/
+**/*.rs.bk
+
+# 验证日志集中落位（本地验证产物，不入库）
+/logs/
+
+# 编辑器与系统噪声
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+# 工具链状态目录（Mimosa 等；属环境产物，不入库）
+.mimosa/
+.trae/
+.workbuddy/
+.zwork/
+.codeartsdoer/
+
+# 前端依赖与构建中间产物（frontend/web/ 是构建产物落位目录，**入库**）
+node_modules/
+.webup/
+**/.next/
+**/web-src/**/out/
+
+# 客户端 SDK 的构建与缓存产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# 本地证书与日志（TLS 证书自行生成，勿提交）
+certs/
+*.log
+server.out
+server.err
+# 互操作夹具的本地证书（由各自的 gen_cert.py / generate_cert.py 生成）
+test/interop*/*.pem
+
+# AI 协作文档（仅本地使用，不入公共仓库）
+**/AGENTS.md
+**/HANDOVER.md
+**/CLAUDE.md
+/agent/

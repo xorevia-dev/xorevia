@@ -1,0 +1,33 @@
+[package]
+name = "xorevia-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：nginx stream 等价物（TCP/UDP 代理、upstream 均衡、proxy_protocol、ssl_preread、限流限连、access、日志）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_stream"
+path = "src/lib.rs"
+
+[features]
+# 默认只做明文转发；TLS 终结会带入 rustls 三件套，按需打开。
+default = []
+tls = ["dep:rustls", "dep:tokio-rustls"]
+
+[dependencies]
+xorevia-core = { workspace = true }
+# 只借 CIDR 判定，不引入 HTTP 侧的 allow/deny 中间件（default-features=false）
+xorevia-acl = { workspace = true, default-features = false }
+# 复用时间变量格式化（`$time_local` / `$time_iso8601`），避免两份日期实现
+xorevia-vars = { workspace = true }
+tokio = { workspace = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[lints]
+workspace = true

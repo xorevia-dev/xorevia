@@ -1,0 +1,17 @@
+[package]
+name = "xorevia-location"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "nginx location 匹配算法：精确 / 最长前缀 / ^~ / 正则"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+# `location ~ 正则` / `~*`：本仓自带的零依赖正则引擎
+xorevia-regex = { workspace = true }
+
+[lints]
+workspace = true

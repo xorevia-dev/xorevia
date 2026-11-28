@@ -1,0 +1,23 @@
+[package]
+name = "xorevia-basic-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：HTTP Basic 认证（auth_basic）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_basic_auth"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

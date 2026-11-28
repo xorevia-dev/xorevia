@@ -1,0 +1,24 @@
+[package]
+name = "xorevia-secure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：安全响应头、HTTPS 跳转与请求级 panic 隔离"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_secure"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-telemetry = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+[lints]
+workspace = true

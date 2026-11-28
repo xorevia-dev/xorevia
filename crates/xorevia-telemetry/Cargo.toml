@@ -1,0 +1,28 @@
+[package]
+name = "xorevia-telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 遥测组件：结构化日志与进程内指标（原子直方图 + Prometheus 文本渲染）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_telemetry"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# 关闭时由本 crate 内的同名空实现兜住调用点：调用方不需要任何 cfg 分支
+default = []
+metrics = []
+
+[lints]
+workspace = true

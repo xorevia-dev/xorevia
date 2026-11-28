@@ -1,0 +1,32 @@
+name: Publish npm
+
+# 打 `node-client-v*` 标签时发布 Node SDK 到 npm。
+# 需要在仓库 Secrets 配置 NPM_TOKEN（npmjs.com → Access Tokens → Publish）。
+on:
+  push:
+    tags: ["node-client-v*"]
+
+permissions:
+  id-token: write   # npm provenance
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clients/node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Install & build
+        run: |
+          npm ci
+          npm run build
+      - name: Publish
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

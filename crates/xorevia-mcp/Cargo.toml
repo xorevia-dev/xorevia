@@ -1,0 +1,30 @@
+[package]
+name = "xorevia-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件:AI MCP 服务端(Model Context Protocol,Streamable HTTP,零第三方 SDK)"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+# 组件层依赖红线:自研协议,只依赖内核 crate 与已放行的 serde 家族;不引第三方 MCP SDK。
+xorevia-core = { workspace = true }
+xorevia-handler = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bytes = { workspace = true }
+# 会话 ID 的 OS CSPRNG(与 xorevia-h3 / xorevia-userid 同源),取代可预测的时间+计数器 FNV 拼接。
+getrandom = { workspace = true }
+# #[tokio::test] 与异步运行时支撑。
+tokio = { workspace = true }
+
+[lints]
+workspace = true

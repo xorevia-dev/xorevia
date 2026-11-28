@@ -1,0 +1,29 @@
+[package]
+name = "xorevia-ws"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：WebSocket（RFC 6455 帧编解码、socket 接管、Hub）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_ws"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-handler = { workspace = true }
+xorevia-rt = { workspace = true }
+xorevia-telemetry = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+sha1 = { workspace = true }
+base64 = { workspace = true }
+[features]
+default = []
+[lints]
+workspace = true

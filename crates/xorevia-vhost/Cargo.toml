@@ -1,0 +1,28 @@
+[package]
+name = "xorevia-vhost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：按 Host 分发虚拟主机（Nginx server_name / server 块的等价物）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_vhost"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+# `server_name ~正则`：本仓自带的零依赖正则引擎
+xorevia-regex = { workspace = true }
+# 捕获组 → `$1..$9` 命名变量源（`VhostVars` 实现 `xorevia_vars::NamedSource`）
+xorevia-vars = { workspace = true }
+
+[lints]
+workspace = true
+[dev-dependencies]
+tokio = { workspace = true }

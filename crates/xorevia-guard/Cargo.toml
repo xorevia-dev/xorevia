@@ -1,0 +1,29 @@
+[package]
+name = "xorevia-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：并发闸门、单请求超时与请求体上限"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_guard"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# 键级并发限制（Nginx limit_conn）：默认不编译，由门面的 `limit-conn` 打开
+default = []
+limit-conn = []
+
+[lints]
+workspace = true

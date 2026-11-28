@@ -1,0 +1,28 @@
+[package]
+name = "xorevia-multipart"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：multipart/form-data 提取器（文本与文件字段）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_multipart"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-handler = { workspace = true }
+multer = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+default = []
+[lints]
+workspace = true

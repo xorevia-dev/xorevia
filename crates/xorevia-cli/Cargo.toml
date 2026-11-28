@@ -1,0 +1,27 @@
+[package]
+name = "xorevia-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 统一包管理 CLI：add / update / remove / list 语言包、CA、DNS 适配器与 ACME 扩展"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "xorevia-cli"
+path = "src/main.rs"
+
+[lib]
+name = "xorevia_cli"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+xorevia-acme = { workspace = true }
+
+[lints]
+workspace = true

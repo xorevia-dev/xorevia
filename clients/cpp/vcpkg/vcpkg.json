@@ -1,0 +1,8 @@
+{
+  "name": "xorevia",
+  "version": "0.0.1-alpha.1",
+  "description": "Official C++17 header-only client for the Xorevia web framework (no TLS backend linked)",
+  "homepage": "https://www.xorevia.net",
+  "license": "MIT",
+  "dependencies": []
+}

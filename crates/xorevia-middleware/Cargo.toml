@@ -1,0 +1,22 @@
+[package]
+name = "xorevia-middleware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 中间件链内核：Middleware / Next / Endpoint / map_request|map_response / middleware_fn!"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_middleware"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+[lints]
+workspace = true

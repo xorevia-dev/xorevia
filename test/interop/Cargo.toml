@@ -1,0 +1,22 @@
+[package]
+name = "interop-server"
+version = "0.0.1-alpha.1"
+edition = "2021"
+publish = false
+
+# 独立的 workspace：回归工具不是产物，也不参与主 workspace 的构建/测试。
+[workspace]
+
+# 独立 workspace 不继承主 workspace 的 lints：补上同一条 unsafe 红线
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[lints]
+workspace = true
+
+[dependencies]
+xorevia-rt = { path = "../../../xorevia-core/crates/xorevia-rt", features = ["h3", "h2"] }
+xorevia-tls = { path = "../../../xorevia-core/crates/xorevia-tls" }
+xorevia-core = { path = "../../../xorevia-core/crates/xorevia-core" }
+tokio = { version = "1", features = ["full"] }
+bytes = "1"

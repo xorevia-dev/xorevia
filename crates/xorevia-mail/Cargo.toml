@@ -1,0 +1,42 @@
+[package]
+name = "xorevia-mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：POP3 / IMAP / SMTP 邮件代理（auth_http 认证回调 / STARTTLS / 上游转发）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_mail"
+path = "src/lib.rs"
+
+# 协议默认全开：邮件代理是"一个组件三种前端"，不存在只编译 SMTP 的常见诉求；
+# 需要裁剪可用 `default-features = false` 再单独挑协议。
+# `tls` 是 STARTTLS 的唯一开关：它把 rustls 带进依赖树，关掉时
+# `starttls != off` 的监听端会在构造期直接报错，而不是运行时静默退化成明文。
+[features]
+default = ["smtp", "pop3", "imap"]
+smtp = []
+pop3 = []
+imap = []
+tls = ["dep:rustls", "dep:tokio-rustls"]
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-telemetry = { workspace = true }
+tokio = { workspace = true }
+base64 = { workspace = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+
+[lints]
+workspace = true

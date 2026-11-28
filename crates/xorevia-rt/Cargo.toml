@@ -1,0 +1,57 @@
+[package]
+name = "xorevia-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 运行时：多线程 runtime、accept 与连接预算、连接循环（keep-alive/pipelining/超时/升级）、优雅关闭"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_rt"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-telemetry = { workspace = true }
+# `proxy_protocol_trusted` 的 CIDR 匹配：与 realip / stream 共用 `xorevia-acl` 的 net 模块
+# （同一条"只此一份"原则：CIDR 语义错一次，ACL、限流、PROXY 头三处一起错）。
+# `default-features = false` 关掉 path-rules / dynamic-list，只剩解析与掩码比较。
+xorevia-acl = { workspace = true, default-features = false }
+xorevia-tls = { workspace = true, optional = true }
+# HTTP/2 协议层：本 crate 只做 ALPN/h2c 分派与 `Dispatcher` 适配，协议细节全在 xorevia-h2
+xorevia-h2 = { workspace = true, optional = true }
+# HTTP/3 协议层（QUIC/QPACK）：本 crate 只做 UDP 监听、连接任务与 `Dispatcher` 适配
+xorevia-h3 = { workspace = true, optional = true }
+# process：控制通道与 master/worker 子进程管理（src/process.rs）。
+# 必须由本 crate 自己声明——本地 `cargo test --workspace` 会把别的成员的
+# feature 统一进来，掩盖欠账；CI 的纯净解析（atlas 的 release 构建）立刻翻红。
+tokio = { workspace = true, features = ["process"] }
+bytes = { workspace = true }
+memchr = { workspace = true }
+# 连接层唯一的第三方件：绑定路径需要 `listen(backlog)`（std 无法指定 backlog），
+# 所以这里不是可选依赖 —— `backlog` 这个对外承诺的参数必须在每条绑定路径上都真实生效
+socket2 = { workspace = true }
+
+[features]
+default = []
+# 允许多监听套接字（SO_REUSEPORT）：仅 Unix 有效；关闭时 `listeners > 1` 会在绑定阶段报错
+reuseport = []
+# 与 `reuseport` 解耦：过去 tls 顺手打开 reuseport 只是因为两者共用 socket2，
+# 现在 socket2 已是本包必需依赖，那层耦合没有依据。开 TLS 不该顺带改变监听套接字语义
+#（nginx 的 ssl 与 reuseport 也是各自独立的开关）
+tls = ["dep:xorevia-tls"]
+# HTTP/2：编译期把协议层挂进来；运行时还需 `ServerConfig::http2 = true` 才对外生效
+h2 = ["dep:xorevia-h2"]
+# HTTP/3：QUIC 必须跑在 TLS 1.3 上，所以它在编译期同时要求 `tls`
+h3 = ["dep:xorevia-h3", "tls"]
+
+[dev-dependencies]
+# `#[tokio::test(start_paused = true)]`（控制通道超时测试的虚拟时钟）需要 test-util；
+# 只进 dev，不影响发布构建。
+tokio = { workspace = true, features = ["test-util"] }
+[lints]
+workspace = true

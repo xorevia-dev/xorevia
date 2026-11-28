@@ -1,0 +1,37 @@
+[package]
+name = "xorevia-static"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：静态资源引擎（安全校验/MIME/条件请求/压缩变体/Range/SPA/内存缓存/方法策略）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_static"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-handler = { workspace = true }
+xorevia-telemetry = { workspace = true }
+xorevia-compress = { workspace = true, optional = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+[features]
+default = []
+# 自动 `Cache-Control` 头与 Range/206：真正的编译期开关（lib.rs 里有 cfg 判定点）。
+# 注意 `precompress` 不是 feature——预压缩变体只是"原样发送磁盘上的 .br/.gz"，
+# 不需要压缩编码器，属于运行时能力，由 `EngineConfig::precompressed` 控制。
+cache-control = []
+range = []
+# `compress` 是编码器挂载点；算法 feature 同时打开它并转发到编码器。
+# 预压缩文件发送不依赖这些 feature。
+compress = ["dep:xorevia-compress"]
+gzip = ["compress", "xorevia-compress/gzip"]
+brotli-algo = ["compress", "xorevia-compress/brotli-algo"]
+[lints]
+workspace = true

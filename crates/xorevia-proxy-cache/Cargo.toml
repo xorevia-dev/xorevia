@@ -1,0 +1,29 @@
+[package]
+name = "xorevia-proxy-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：进程内 HTTP 响应缓存（proxy_cache 安全子集）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_proxy_cache"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+# `proxy_cache_key` 的自定义缓存键要用 nginx 变量语法（$scheme$host$request_uri…）
+xorevia-vars = { workspace = true }
+# `proxy_cache_lock` 的请求合并需要 `Notify` 与超时（tokio 的 sync/time）
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

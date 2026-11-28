@@ -1,0 +1,23 @@
+[package]
+name = "xorevia-h2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 的 HTTP/2 协议层（自研帧层与 HPACK 头部压缩，未接入门面，属进行中组件）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_h2"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+
+[lints]
+workspace = true

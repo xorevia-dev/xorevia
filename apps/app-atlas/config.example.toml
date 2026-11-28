@@ -1,0 +1,558 @@
+# config.toml — 独立版配置示例（全仓唯一读配置文件的地方）
+#
+# 仓库里这份示例叫 config.example.toml；要启用时拷贝为同目录的 config.toml 即可。
+#
+# 用法：
+#   xorevia                     # 读工作目录的 config.toml（本文件名）
+#   xorevia --config /etc/xorevia/atlas.toml
+#   xorevia --check             # 只校验不启动
+#
+# 规则：
+#   * 所有节、所有字段均可省略；省略 = 使用内置默认（与不写配置文件完全一致）。
+#   * 未知键会拒绝启动（拼错键名静默通过是最贵的运维事故）。
+#   * 时长写法与 nginx 相同："30s" / "500ms" / "2m" / "1h"，裸数字按秒。
+#   * 未编译进二进制的功能在配置里开启 → 启动期报错并指明所需 feature，
+#     绝不静默忽略。
+#
+# 本文件**故意逐项注释掉**：直接拷到生产环境会得到"全默认 + 一个显式端口"，
+# 不会因为示例值而意外改行为。每一项都标注了对应的 nginx 指令。
+
+# ---------------------------------------------------------------- [server]
+
+[server]
+# 监听地址（可多个，nginx `listen` 的多行形态）。缺省 127.0.0.1:8080。
+#listen = ["127.0.0.1:8080"]
+#listen = ["0.0.0.0:8080", "0.0.0.0:8081"]
+
+# tokio 工作线程数（nginx `worker_processes`）。缺省 = CPU 数。
+#worker_threads = 8
+
+# 每端点 accept 套接字数（nginx reuseport 场景下的 worker 复制）。
+# 仅 Unix 且编译启用 `reuseport` feature 时 >1 可用，否则启动期报错。
+#listeners = 1
+
+# listen backlog（nginx `listen ... backlog=`）。缺省 1024。
+#backlog = 2048
+
+# 单请求读超时（nginx client_header_timeout / client_body_timeout 的合并口径）。缺省 30s。
+#read_timeout = "30s"
+
+# 单响应写超时（nginx `send_timeout`）。缺省 30s。
+#write_timeout = "30s"
+
+# keep-alive 空闲超时（nginx `keepalive_timeout`）。缺省 65s。
+# 必须大于 read_timeout，否则校验拒绝（历史缺陷 C-22 的教训）。
+#keepalive_idle = "75s"
+
+# 单连接最大请求数（nginx `keepalive_requests`）。缺省 1000；0 会被拒绝
+#（"每个响应都关连接"不是这个字段的活，请在上游反代下发 Connection: close）。
+#max_keepalive_requests = 2000
+
+# 头部总字节上限，超出 431。缺省 32 KiB。
+#max_head_bytes = 32768
+
+# 头部行数上限，超出 431。缺省 128。
+#max_headers = 128
+
+# 单行上限，超出 431。缺省 16 KiB。
+#max_line_bytes = 16384
+
+# URI 上限，超出 414。缺省 12 KiB。
+#max_uri_bytes = 12288
+
+# 报体上限，超出 413（nginx `client_max_body_size`）。缺省 2 MiB。
+#max_body_bytes = 4194304
+
+# 并发连接上限，超出拒连（nginx `worker_connections` 的连接预算语义）。缺省 100000。
+#max_connections = 100000
+
+# 优雅关闭等待在途请求的最长时间（systemd 的 TimeoutStopSec 应配得比它大）。缺省 10s。
+#shutdown_timeout = "15s"
+
+# 信任 X-Forwarded-For（nginx set_real_ip_from + real_ip_header 的简化布尔）。
+# **只在可信反向代理之后才开**——开着时客户端可伪造来源 IP 影响限流分桶。缺省 false。
+#trust_proxy = false
+
+# 入口是否用 PROXY protocol（nginx `listen ... proxy_protocol`）。
+# 开在 LB（HAProxy / NLB / Cloudflare Spectrum）后面时必须开：否则 $remote_addr、
+# ACL、限流看到的都是 LB 的地址。来自可信网段的连接缺失或非法一律 400 并关连接；
+# 只在明文监听生效。
+# **开了就必须配 proxy_protocol_trusted**：PROXY 头没有完整性保护，谁都能写。
+#proxy_protocol = false
+# 允许发 PROXY 头的直连对端网段（nginx `set_real_ip_from`）。
+# 不在名单里的对端不读 PROXY 头，按普通连接处理（源 = socket 对端）。
+#proxy_protocol_trusted = ["10.0.0.0/8", "192.0.2.7/32"]
+
+# 服务标识：Server: 头 / /api/info 的 service / 线程名前缀。缺省 "xorevia"。
+#service_name = "xorevia-edge"
+
+# 服务块名（nginx `server_name` 的首个名字）：供 `$server_name` 使用，不参与路由
+# （独立版是单站点进程）。缺省不设置（变量渲染为空串）。
+#server_name = "example.com"
+
+# 是否发 Server: 头（nginx `server_tokens off` 只藏版本，这里是整个头）。
+# 注意与 service_name 的联动：service_name 总是生效（/api/info 自述），
+# server_header = false 只是让响应头里不出现它。缺省 true。
+#server_header = true
+
+# 响应字符集声明（nginx `charset`；feature `charset`）：只补 Content-Type 的 charset=，
+# 不做字节重编码。charset_types 覆盖默认的 text/* + JSON/JS/XML 集合。
+#charset = "utf-8"
+#charset_types = ["text/html", "application/json"]
+
+# 响应解压（nginx `gunzip on`；feature `gunzip`）：客户端不接受 gzip 时解压上游表示。
+#gunzip = true
+
+# ---------------------------------------------------------------- [tls]
+# 需要编译启用 `tls` feature（--features tls）；未编译时本节出现即启动报错。
+
+#[tls]
+#cert = "/etc/xorevia/fullchain.pem"        # nginx ssl_certificate
+#key = "/etc/xorevia/privkey.pem"           # nginx ssl_certificate_key
+#listen = ["0.0.0.0:8443"]               # HTTPS 端点（明文端点在 [server].listen）
+#allow_tls12 = false                     # nginx ssl_protocols TLSv1.2 的开关；缺省仅 1.3
+#protocols = ["TLSv1.3", "TLSv1.2"]      # nginx ssl_protocols（优先于 allow_tls12；只认 1.2/1.3）
+#ciphers = "HIGH:!aNULL:!MD5"            # nginx ssl_ciphers（TLS1.2 套件，OpenSSL 写法）
+#tls13_ciphersuites = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384"
+#                                        # nginx ssl_conf_command Ciphersuites ...
+#ecdh_curves = "X25519:P-256"            # nginx ssl_ecdh_curve / ssl_conf_command Groups ...
+#conf_commands = ["Groups X25519:P-384"] # nginx ssl_conf_command 原生写法（只认 Ciphersuites/Groups）
+#client_ca = ["/etc/xorevia/client-ca.pem"] # mTLS（nginx ssl_client_certificate）
+#verify_client = "optional"              # nginx ssl_verify_client：off/on/optional/optional_no_ca
+#verify_depth = 2                        # nginx ssl_verify_depth（0 或缺省 = 不限）
+#session_cache = "shared:xorevia:10m"       # nginx ssl_session_cache：off/none/builtin[:n]/shared:name:size
+#session_timeout = "5m"                  # nginx ssl_session_timeout（缺省 5m）
+#session_tickets = true                  # nginx ssl_session_tickets（缺省 on）
+#stapling = "/etc/xorevia/ocsp.der"         # nginx ssl_stapling（预生成的 OCSP 响应 DER）
+#stapling_refresh = "1h"                 # 重新读取 stapling 文件的间隔（不发起网络请求）
+#stapling_verify = true                  # nginx ssl_stapling_verify（验签+链+新鲜度；需 trusted_certificate）
+#trusted_certificate = "/etc/xorevia/ca.pem"  # nginx ssl_trusted_certificate（OCSP 验签信任锚，可含链）
+#reject_handshake = false                # nginx ssl_reject_handshake（整监听黑洞端点）
+#reject_sni = ["old.example.com", "*.blackhole.test"]  # 按 SNI 拒绝（等价于某些 vhost 的 ssl_reject_handshake）
+#cert_reload_interval = "10s"            # 证书文件轮询重载（本仓便利项，非 nginx 行为）
+
+# SNI 多证书（nginx server_name + 证书对）：一节一个证书，domains 可多个。
+# 名字支持一级通配（`*.example.com` 匹配 `a.example.com`，与 nginx server_name 一致）。
+#[[tls.sni]]
+#domains = ["api.example.com", "www.example.com", "*.edge.example.com"]
+#cert = "/etc/xorevia/api-fullchain.pem"
+#key = "/etc/xorevia/api-privkey.pem"
+
+# ------------------------------------------------------------ [governance]
+
+[governance]
+# 并发处理许可数，超出快速 503。缺省 2048。
+#max_concurrency = 4096
+
+# 单请求处理预算，超时 408。缺省 15s。
+#request_timeout = "20s"
+
+# 限流：桶容量（突发额度）与每秒补充（nginx limit_req 的 rate/burst 口径）。
+# 缺省 120 / 40。需要编译启用 `rate-limit` feature。
+#rate_limit_burst = 200
+#rate_limit_refill = 50
+
+# 压缩：门槛字节与质量 0-11（nginx gzip_min_length / gzip_comp_level）。
+# 缺省 1024 / 5。需要编译启用 `compress` feature。
+#compress_min_size = 2048
+#compress_quality = 7
+
+# 慢请求告警阈值。缺省 500ms。需要编译启用 `trace` feature。
+#trace_slow_after = "1s"
+
+# 业务 API 的显式 CORS Origin 白名单。缺省/空 = 关闭跨域；不允许用 "*"。
+# 诊断、面板与 MCP 路径不参与 CORS。需要编译启用 `cors` feature。
+#cors_allowed_origins = ["https://app.example.com"]
+
+# ------------------------------------------------------------------- [auth]
+
+[auth]
+# 用户业务 API（/api/users、/api/user）的 Bearer 令牌。
+# 不配置时只允许直连回环对端；配置后所有请求都必须带 Authorization: Bearer <token>。
+# 非回环监听或 [server].proxy_protocol=true 时强制要求非空令牌。
+#token = "replace-with-a-long-random-user-api-secret"
+
+# --------------------------------------------------------------- [static]
+# 独立版默认不托管前端（纯 API）。打开需要编译启用 `static-engine` feature。
+
+#[static]
+#enabled = true
+#root = "/var/www/xorevia"       # 缺省用源码树内 web/
+#memory_cache = 33554432      # 内存缓存字节上限（缺省 32 MiB；仅在 enabled = true 时生效）
+#max_memory_file = 524288     # 单文件进缓存上限（缺省 512 KiB；仅 enabled = true 时生效）
+
+# try_files（nginx `try_files $uri $uri/ /index.html;`）：按顺序探测，第一个命中即出库。
+# 支持的候选只有：$uri、$uri/、$uri<后缀>（如 $uri.html）、字面 /路径、末尾 =状态码。
+# 配上它就不再走 spa 回退（最后一项自己表达回退）；写错的候选会让启动失败。
+#try_files = ["$uri", "$uri/", "/index.html", "=404"]
+
+# 目录请求随机挑一个文件（nginx `random_index on`；先于 index 模块生效）。
+#random_index = false
+
+# 目录列表开关（nginx `autoindex on|off`，缺省 off）。
+# 打开后无索引文件的目录请求返回列表；autoindex_format 决定列表的输出形态。
+#autoindex = false
+
+# 目录列表格式（nginx `autoindex_format html|xml|json|jsonp`，缺省 html）。
+# 只认这四个值；写错会让启动失败（否则会按 html 静默出报体）。
+# JSON/XML 面向采集脚本：name / type / size / mtime 四个字段与 nginx 同义。
+# 与 autoindex 同用：开关决定"有没有列表"，格式决定"列表长什么样"。
+#autoindex_format = "html"
+
+# 单次请求最多服务多少个 Range 区间（nginx `max_ranges`，缺省 16）。
+# 超过上限按 nginx 语义**忽略 Range 返回 200 全量**；0 = 完全忽略 Range。
+#max_ranges = 16
+
+# ---------------------------------------------------------------- [panel]
+
+[panel]
+# 运维面板 /api/panel/**（系统/监控/站点/文件管理）。缺省 false。
+# 未编译 feature `panel` 时开启会启动期报错。
+#
+# 面板没有配置期令牌：**首次打开时页面要求设置管理员用户名/口令**，之后用它
+# 登录换 HttpOnly 会话 Cookie（默认 8 小时，滑动续期）。账号与会话存在 db 指向的
+# SQLite 文件里（Unix 上权限 0600）；忘记口令 = 停服务删掉该文件，下次重新初始化。
+#db = "xorevia-panel.db"      # 缺省：进程工作目录下的这个文件
+#allowed_hosts = []           # 用域名/同机反代访问面板时把域名列在这里
+#enabled = true
+
+# ---------------------------------------------------------------- [mcp]
+
+[mcp]
+# AI MCP 端点（/api/mcp，Streamable HTTP）：把面板能力（系统/文件/站点）开放给
+# AI 助手的 tools。缺省 false；显式 enabled=true 时必须配置非空 token。
+#
+# MCP 客户端（AI 助手）用不了浏览器的会话 Cookie，所以它有**自己**的 Bearer 令牌，
+# 与面板账号体系无关：`Authorization: Bearer <token>`。
+# 端点内建回环 + Host/Origin + Bearer 守卫；未编译 feature `mcp` 时开启会启动期报错。
+#token = "replace-with-a-long-random-secret"
+#enabled = true
+
+# ------------------------------------------------------------------ [log]
+
+[log]
+# error | warn | info | debug | trace。缺省 info。
+#level = "info"
+
+# 可配置访问日志（nginx `log_format` / `access_log`）。需要 `access-log` feature。
+# 格式里的 `$var` 与文档 17 §2.8 的变量表一致；未知变量会在启动期报错。
+#access_log_format = '$time_iso8601 $remote_addr "$request" $status $body_bytes_sent $request_time ms'
+#access_log_path = "/var/log/xorevia/access.log"   # 不写 = stdout
+
+# ----------------------------------------------------------- [auth_basic]
+# HTTP Basic 认证（nginx auth_basic / auth_basic_user_file）。需要 `basic-auth` feature。
+# 支持明文与 `{SHA}`（htpasswd -s）两种 htpasswd 行。
+#[auth_basic]
+#user_file = "/etc/xorevia/htpasswd"
+#realm = "Restricted"
+
+# ----------------------------------------------------------- [error_page]
+# 状态码 → 进程内页面（nginx error_page）。页面由路由表/静态引擎服务，
+# 状态码默认保留；`rewrite_status` 对应 `=200` 写法。需要 `error-page` feature。
+#[error_page]
+#fallback = "/50x.html"
+#recursive = false
+#[[error_page.rules]]
+#status = 404
+#path = "/404.html"
+#[[error_page.rules]]
+#status = 502
+#path = "/50x.html"
+
+# ----------------------------------------------------------------- [geo]
+# geo / map 查表变量（nginx geo / map）。需要 `geo` feature；定义出的 `$name`
+# 可被 `[log] access_log_format` 与代码里的 `Headers::named` 引用。
+# key = "$remote_addr" 时条目可写 CIDR；其它变量只能精确匹配。
+#[[geo.tables]]
+#name = "region"
+#key = "$remote_addr"
+#default = "wan"
+#[[geo.tables.entries]]
+#key = "10.0.0.0/8"
+#value = "lan"
+#[[geo.tables]]
+#name = "tier"
+#key = "$http_x_tenant"
+#default = "free"
+#[[geo.tables.entries]]
+#key = "acme"
+#value = "pro"
+
+# ----------------------------------------------------------- [secure_link]
+# 带过期时间的签名下载（默认 HMAC-SHA256）。
+# 需要 `secure-link` feature。`expression` 通常取 query 里的摘要与时间戳；
+# `message` 可用 `$secure_link_expires` / `$uri` / `$remote_addr` / `$arg_*` /
+# `$http_*`，`secret` 独立保存且不会出现在 Debug 输出里。
+# 迁移既有 nginx 配置时可显式设 `algorithm = "nginx-md5"` 并把模板写入 `md5`；
+# MD5 仅作兼容，不要用于新链接。旧式 `secure_link_secret` 不支持。
+#[secure_link]
+#algorithm = "hmac-sha256"     # 默认；兼容旧 nginx 时才改成 "nginx-md5"
+#expression = "$arg_sig,$arg_expires"
+#message = "$secure_link_expires$uri$remote_addr"
+#secret = "replace-with-a-long-random-secret"
+#prefix = "/download"          # 省略 = 全站；建议只保护下载前缀
+#invalid_status = 403          # 签名缺失/不匹配
+#expired_status = 410          # 签名正确但已过期
+
+# --------------------------------------------------------------- [mail]
+# 邮件代理（POP3 / IMAP / SMTP），对齐 nginx `mail {}`。需要 `mail` feature，
+# STARTTLS 还需 `mail-tls` feature。每个 `[[mail.listeners]]` 对应 nginx 的一个
+# `server { listen …; protocol …; }`；上游地址**不来自配置**，由 auth_http 的
+# `Auth-Server` / `Auth-Port` 决定（nginx mail 没有 `proxy_pass`）。
+#[mail]
+#auth_http = "http://127.0.0.1:9000/auth"   # 必填；本仓只支持 http://
+#auth_http_timeout = "60s"
+#timeout = "60s"            # 会话空闲超时（nginx timeout）
+#connect_timeout = "10s"    # 上游建连超时（本仓拓宽项；nginx 复用 timeout）
+#server_name = "mail.example.com"
+#proxy_pass_error_message = false   # 上游认证失败时透传上游原文
+#xclient = false            # 仅 SMTP：上游握手发送 XCLIENT
+#smtp_auth = true           # false 时 EHLO 不宣告 AUTH
+#max_errors = 1
+#max_line_bytes = 8192
+# max_connections / max_connections_per_ip：省略 = 不限；写 0 会被拒绝
+#access_log = true          # 会话日志默认开（对齐 nginx）；false 可关闭
+#access_log_format = '$mail_client_addr $mail_protocol $mail_starttls $mail_status $mail_session_time'
+#access_log_path = "/var/log/xorevia/mail.log"   # 不写 = stdout
+#[mail.auth_http_headers]
+#X-Auth-Key = "replace-with-a-secret"
+#[[mail.listeners]]
+#listen = "110"             # 裸端口 = 0.0.0.0:110
+#protocol = "pop3"
+#starttls = "off"           # off | on | only
+#[[mail.listeners]]
+#listen = "0.0.0.0:25"
+#protocol = "smtp"
+#starttls = "only"          # 强制 STARTTLS（需要 mail-tls + cert/key）
+#cert = "/etc/xorevia/mail.pem"
+#key = "/etc/xorevia/mail.key"
+
+# ------------------------------------------------------------- [stream]
+# 四层代理（TCP/UDP），对齐 nginx `stream {}`。需要 `stream` feature；
+# `[stream.server.tls]` 还需要 `stream-tls`。未编译对应 feature 时本节出现即启动报错。
+# 与 HTTP/mail 一样，SIGHUP 只重载应用层配置；**改 [stream] 必须重启进程**，
+# reload 会检测到差异并保留旧四层配置（不会静默换掉在途连接的上游语义）。
+#
+# 与 nginx 的已知边界：
+#   * limit_conn / limit_req 是进程内计数（不跨 worker/进程共享 zone）；
+#   * limit_req 超出即拒绝（等价 nginx `nodelay`），不排队延迟；
+#   * 无主动健康检查、无 upstream `zone` 共享内存、无 `slow_start`；
+#   * proxy_buffer_size / preread_buffer_size 写**字节整数**（16k 写 16384）；
+#   * UDP 不支持 PROXY protocol / TLS / ssl_preread。
+#
+#[stream]
+#
+# 命名上游分组（nginx `upstream NAME { ... }`）。
+# algorithm: round_robin（默认）| least_conn | ip_hash | hash
+# hash 时必须给 hash_key：$remote_addr | $ssl_preread_server_name | 字面常量
+#[[stream.upstream]]
+#name = "backend"
+#algorithm = "round_robin"
+#hash_key = "$remote_addr"
+#max_fails = 1                 # upstream 级默认（nginx max_fails）
+#fail_timeout = "10s"           # nginx fail_timeout
+#[[stream.upstream.server]]
+#address = "127.0.0.1:9001"
+#weight = 1                    # 1..=1000
+#backup = false
+#down = false
+#max_conns = 0                 # 0 = 不限
+#[[stream.upstream.server]]
+#address = "127.0.0.1:9002"
+#
+# 一个 listen 块（nginx `server { listen ...; }`）。proxy_pass 与 upstream 二选一：
+# proxy_pass 写地址，upstream 写上面的分组名。
+#[[stream.server]]
+#listen = "0.0.0.0:12345"      # 必须是 ip:port；支持 :0（测试/内核分配）
+#udp = false                   # nginx `listen ... udp`
+#proxy_pass = "127.0.0.1:9000"
+#upstream = "backend"
+#proxy_timeout = "10m"         # 默认 600s（nginx proxy_timeout）
+#proxy_connect_timeout = "60s" # 默认 60s
+#proxy_buffer_size = 16384     # 默认 16k，下限 1k（字节整数）
+#proxy_protocol = false        # nginx `listen ... proxy_protocol`（入站）
+# 开启入站 PROXY 时必须列出可信来源网段（nginx `set_real_ip_from`）：只有这些
+# 直连对端声明的 PROXY 头才被采信，否则任何人都能伪造源 IP 绕过 ACL/限流。
+#proxy_protocol_trusted = ["127.0.0.1/32", "10.0.0.0/8"]
+#proxy_protocol_out = "off"    # off | v1 | v2（出站；nginx 上游只发 v2）
+#ssl_preread = false           # nginx `ssl_preread on`
+#ssl_handshake_timeout = "60s"
+#preread_buffer_size = 16384
+#preread_timeout = "30s"
+#
+# stream 级访问控制，顺序即 nginx allow/deny 顺序（先命中先决）。
+#access = ["allow 10.0.0.0/8", "deny all"]
+#
+# 限连（每 IP 在途连接）与限速（每秒许可 + burst；超出立即拒绝）。
+#limit_conn = 10
+#[stream.server.limit_req]
+#rate = 50.0
+#burst = 100
+#
+# 会话日志（nginx access_log / log_format）。path 省略 = stdout；format 省略 = combined。
+# 未知变量（含 `$ssl_preread_server_name` 拼错）在启动期报错。
+#[stream.server.access_log]
+#path = "/var/log/xorevia/stream.log"
+#format = '$remote_addr [$time_local] $status $bytes_sent $ssl_preread_server_name'
+#
+# $time_local 的时区（秒数或 "+08:00"）；默认 UTC。
+#timezone_offset = "+08:00"
+#
+# ssl_preread + SNI 分流（nginx `map $ssl_preread_server_name $backend`）。
+#server_name 支持精确名与一级通配 `*.example.com`；未命中走 sni_default，
+# 不写 sni_default 则回落到 proxy_pass / upstream。
+#sni_default = "backend"
+#[[stream.server.sni_route]]
+#server_name = "*.example.com"
+#upstream = "backend"
+#
+# TLS 终结（nginx `ssl on; ssl_certificate ...`）：在 listen 上直接做 TLS，
+# 之后按 SNI 路由明文流量；需要 `stream-tls` feature。
+#[stream.server.tls]
+#cert = "/etc/xorevia/stream-fullchain.pem"
+#key = "/etc/xorevia/stream-privkey.pem"
+#allow_tls12 = true            # 缺省沿用组件默认（true，与 nginx 默认协议一致）
+#alpn = ["h2"]
+#[[stream.server.tls.sni]]
+#domains = ["api.example.com", "*.edge.example.com"]
+#cert = "/etc/xorevia/api-fullchain.pem"
+#key = "/etc/xorevia/api-privkey.pem"
+#
+# UDP 代理示例（不要同时开 ssl_preread / proxy_protocol / TLS）：
+#[[stream.server]]
+#listen = "0.0.0.0:5353"
+#udp = true
+#proxy_pass = "127.0.0.1:5353"
+#proxy_timeout = "10m"
+
+# ---------------------------------------------------------------- [proxy]
+# HTTP 反向代理与 gRPC 反代（nginx `http { upstream …; }` + `location { proxy_pass …; }`）。
+# 需要编译启用 `proxy`；gRPC 另外需要 `grpc`；https/grpcs 上游还需要
+# `proxy-tls-upstream` / `grpc-tls-upstream`。`[http]` 是 `[proxy]` 的别名。
+#
+#[proxy]
+#connect_timeout = "800ms"      # 节级默认；route 可逐项覆盖
+#read_timeout = "10s"
+#write_timeout = "10s"
+#buffering = true               # false → 流式转发（nginx proxy_buffering off）
+#max_response_bytes = 8388608   # 响应体上限（保护内存）
+#http_version = "1.1"           # 1.0 / 1.1（nginx proxy_http_version）
+#
+# 缓冲细分（nginx 三件套，全部接到真实转发路径）：
+#proxy_buffer_size = "8k"          # → head_limits.max_head_bytes（上游响应头上限）
+#proxy_buffers = "8 4k"            # 块大小 → max_chunk_bytes（流式下行单块上限）
+#proxy_busy_buffers_size = "16k"   # → 流式转发时同时在途的字节上限
+#
+# 重试与重定向：proxy_next_upstream 累加；tries 含第一次且被上游台数钳制。
+#proxy_next_upstream = ["error", "timeout"]
+#proxy_next_upstream_tries = 2
+#proxy_next_upstream_timeout = "5s"
+#proxy_redirect = "default"     # off（默认）| default | "from to"
+#
+# 磁盘缓存（需要 proxy-cache feature）。path 必填；省略 `[proxy.cache]` = 不开缓存。
+# 节级缓存默认（route 可整组覆盖）：cache_enabled / cache_key / cache_valid /
+# cache_bypass / no_cache / cache_methods / cache_min_uses / cache_lock / cache_revalidate
+#[proxy.cache]
+#path = "/var/cache/xorevia"
+#levels = "1:2"                 # 目录分级（每级 1..=2）
+#inactive = "10m"               # 超过该时长未访问的条目可被清理
+#max_size = "1g"                # 磁盘占用上限（超出按最旧淘汰）
+#
+# 节级默认请求头（location 级非空即整组覆盖，口径同 nginx）。
+#[proxy.proxy_set_header]
+#Host = "$host"                 # 只接受 $host / $http_host / $proxy_host
+#X-Edge = "xorevia"
+#
+# 命名上游分组（nginx `upstream NAME { server …; least_conn; }`）。
+# algorithm: round_robin（默认）| least_conn | ip_hash | hash
+# hash 时必须给 hash_key：$remote_addr | $binary_remote_addr | $uri | $http_<name>
+# max_conns / max_fails / fail_timeout 是组级默认（逐台可覆盖，见 server 块）。
+# keepalive 是空闲连接池上限；zone 只校验语法（单进程无共享内存）。
+#[[proxy.upstream]]
+#name = "backend"
+#algorithm = "least_conn"
+#hash_key = "$remote_addr"
+#max_conns = 32
+#max_fails = 3
+#fail_timeout = "30s"
+#keepalive = 32
+#keepalive_timeout = "60s"
+# 单连接承载的请求数上限（nginx `keepalive_requests`）；达到后归还即关闭。缺省 1000。
+#keepalive_requests = 1000
+# 运行期 DNS（nginx `resolver` / `resolver_timeout`）：只在 server 为域名时生效。
+# 空格分隔多个解析器，可带端口（缺省 53）；超时缺省 5s。
+#resolver = "127.0.0.1:53 8.8.8.8:53"
+#resolver_timeout = "5s"
+#zone = "backend 64k"
+#[[proxy.upstream.server]]
+#address = "127.0.0.1:9000"     # 裸 host:port，不带 scheme / 路径
+#weight = 2
+#backup = false
+#down = false
+#max_conns = 16                 # 逐台覆盖（省略 = 继承组级）
+#max_fails = 3
+#fail_timeout = "10s"
+#
+# HTTP 反代路由。match: prefix（默认）| exact | prefix_no_regex | regex | regex_ci | named；
+# location 必须 / 开头（named 用 @name），不允许落在 /api 下。
+# proxy_pass 可带 URI：字面量 URI = 该前缀 + 命中 location 之外的剩余路径；
+# 含变量（$uri 等）则按展开结果整体发送。
+#[[proxy.route]]
+#location = "/v2/"
+#proxy_pass = "http://backend"   # 或 http://host:port / https://host:port
+#proxy_set_header = { "X-Real-IP" = "$remote_addr" }
+#read_timeout = "5s"            # 覆盖节级
+# 缓存：cache = true 时启用，以下各项覆盖节级同名默认
+#cache = true
+#cache_valid = ["200 10m", "302 1m"]
+#cache_bypass = ["$http_x_nocache"]
+#no_cache = ["$cookie_nocache"]
+# nginx `proxy_cache_purge`：`PURGE` 请求且条件变量非空时删除本键条目（204）。
+#cache_purge = "$cookie_purge"
+#
+# https 上游必须给信任根（本实现恒校验证书链与主机名）。
+#[proxy.route.tls]
+#trust_root = "/etc/xorevia/upstream-ca.pem"
+#
+# gRPC 反代：grpc_pass 只接受 grpc:// / grpcs://；引用上游分组时支持多台，
+# 均衡/摘除/backup/down 与 HTTP 反代同源（分组只接受 round_robin / least_conn）。
+# 请求报体先整段缓冲（失败切换要复用），响应也整段缓冲（`proxy_buffering off` 对 gRPC 报错）。
+#[[proxy.route]]
+#location = "/pkg.Svc/"
+#grpc_pass = "grpc://127.0.0.1:50051"
+#read_timeout = "30s"           # gRPC 的请求总预算
+#max_response_body_bytes 用 max_response_bytes 表达
+
+# ---------------------------------------------------------------- 第十四批新增（2026-11-10）
+# 进程 / 控制通道（nginx `pid` / `worker_processes` / `-s`）
+#   pid：写了才启用 `-s` 回环控制通道（端口写在 `<pid>.ctl`）；不写不会凭空造 pid 文件。
+#   worker_processes > 1 只支持 Unix（master/worker）；Windows 明确报 Unsupported 退出。
+#   命令行：xorevia -s stop|quit|reload|reopen [--pid /var/run/xorevia.pid]
+#pid = "/var/run/xorevia.pid"
+#worker_processes = 1
+#
+# 切片级缓存（nginx `slice` / `slice_start_arg`），与 cache = true 配合。
+# 逐片回源、单请求最多 16 片；多段 Range / 后缀 Range / If-Range 走普通路径。
+#slice = "1m"
+#slice_start_arg = "start"
+#
+# 图像变换（nginx `image_filter`，需 `image-filter` feature；挂在压缩层内侧）。
+# 只处理 png/jpeg/gif/webp；buffer 超限或解码失败 415；链可重复：
+# resize W H / crop W H / rotate 90|180|270 / scale PCT。
+# sharpen/transparency 等不支持参数启动期报错（不静默忽略）。
+#image_filter = "resize 800 600"
+#image_filter_buffer = "2m"
+#image_filter_jpeg_quality = 80
+#
+# 按 vhost 独立 TLS 端点：rustls 的 ServerConfig 握手前选定，同端口按 SNI 切
+# ssl_protocols/ciphers/session 结构上做不到，等价路径是给该 vhost 单独 listen。
+# 任一 per-vhost 参数出现时 listen 必填，且与别的 listen 冲突会在启动期报错。
+#[[tls.sni]]
+#domains = ["api.example.com"]
+#cert = "/etc/xorevia/api.crt"
+#key = "/etc/xorevia/api.key"
+#listen = "127.0.0.1:8444"
+#protocols = ["TLSv1.3"]
+#session_cache = "builtin:1000"
+#session_timeout = "5m"
+

@@ -1,0 +1,28 @@
+[package]
+name = "xorevia-referer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：Referer 防盗链（nginx valid_referers 子集，含 $invalid_referer）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_referer"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+# `valid_referers ~正则` / `~*正则`：本仓自带的零依赖正则引擎
+xorevia-regex = { workspace = true }
+xorevia-middleware = { workspace = true }
+xorevia-vars = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,245 @@
+name: Release (atlas binaries)
+
+# 打 `v*` 标签时构建全平台二进制（架构矩阵对齐 frp），连同 C++ 头文件包
+# 与 sha256 校验文件一起挂到 GitHub Release。产物命名：xorevia-<tag>-<os>_<arch>.zip
+#
+# 平台策略：
+# - Linux 交叉目标（i686 / arm / arm_hf / loong64 / riscv64）在原生 runner 上
+#   装对应 gcc 交叉 linker；aarch64 用 GitHub 原生 arm64 runner。
+#   不用 cross 容器——path 依赖 ../xorevia-core 在容器里挂载不到兄弟目录。
+# - FreeBSD / OpenBSD 无托管 runner，用 vmactions 虚拟机原生编译。
+# - android_arm64 用 NDK 交叉；windows_arm64 用 MSVC 自带的 ARM64 工具链。
+# - MIPS 族不在矩阵内：xorevia 的 TLS 依赖 ring，ring 不支持 MIPS——
+#   不发布没有 TLS 的残缺二进制（缺口如实登记，而非悄悄裁功能）。
+# - 实验性平台（android / loong64 / openbsd）continue-on-error：
+#   单平台失败不阻塞整版发布。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux_amd64
+            bin: xorevia
+            binpath: target/release
+          - os: ubuntu-latest
+            target: linux_i686
+            bin: xorevia
+            binpath: target/i686-unknown-linux-gnu/release
+            extra_targets: i686-unknown-linux-gnu
+            # cc-rs 按 <triple>-gcc 找 C 编译器：gcc-multilib 只提供宿主 gcc，
+            # 必须用交叉包提供 i686-linux-gnu-gcc（linker 同理走交叉 gcc）
+            apt: gcc-i686-linux-gnu
+            linker: i686-linux-gnu-gcc
+          - os: ubuntu-latest
+            target: linux_arm
+            bin: xorevia
+            binpath: target/arm-unknown-linux-gnueabi/release
+            extra_targets: arm-unknown-linux-gnueabi
+            apt: gcc-arm-linux-gnueabi
+            linker: arm-linux-gnueabi-gcc
+          - os: ubuntu-latest
+            target: linux_arm_hf
+            bin: xorevia
+            binpath: target/armv7-unknown-linux-gnueabihf/release
+            extra_targets: armv7-unknown-linux-gnueabihf
+            apt: gcc-arm-linux-gnueabihf
+            linker: arm-linux-gnueabihf-gcc
+          - os: ubuntu-24.04-arm
+            target: linux_arm64
+            bin: xorevia
+            binpath: target/release
+          - os: ubuntu-latest
+            target: linux_loong64
+            bin: xorevia
+            binpath: target/loongarch64-unknown-linux-gnu/release
+            extra_targets: loongarch64-unknown-linux-gnu
+            apt: gcc-loongarch64-linux-gnu
+            linker: loongarch64-linux-gnu-gcc
+            continue-on-error: true
+          - os: ubuntu-latest
+            target: linux_riscv64
+            bin: xorevia
+            binpath: target/riscv64gc-unknown-linux-gnu/release
+            extra_targets: riscv64gc-unknown-linux-gnu
+            apt: gcc-riscv64-linux-gnu
+            linker: riscv64-linux-gnu-gcc
+          - os: ubuntu-latest
+            target: android_arm64
+            bin: xorevia
+            binpath: target/aarch64-linux-android/release
+            extra_targets: aarch64-linux-android
+            android: true
+            continue-on-error: true
+          - os: windows-latest
+            target: windows_amd64
+            bin: xorevia.exe
+            binpath: target/release
+          - os: windows-latest
+            target: windows_i686
+            bin: xorevia.exe
+            binpath: target/i686-pc-windows-msvc/release
+            extra_targets: i686-pc-windows-msvc
+          - os: windows-latest
+            target: windows_arm64
+            bin: xorevia.exe
+            binpath: target/aarch64-pc-windows-msvc/release
+            extra_targets: aarch64-pc-windows-msvc
+          - os: macos-latest
+            target: darwin_arm64
+            bin: xorevia
+            binpath: target/release
+          # macos-13（Intel）已被 GitHub 退役，任务会永远排队等不到 runner；
+          # 在 arm64 的 macos 上交叉编译 x86_64-apple-darwin（clang 自带多架构，
+          # cc-rs 对 Apple 目标自动加 -arch）
+          - os: macos-latest
+            target: darwin_amd64
+            bin: xorevia
+            binpath: target/x86_64-apple-darwin/release
+            extra_targets: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.continue-on-error || false }}
+    env:
+      CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+      CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABI_LINKER: ${{ matrix.linker }}
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: ${{ matrix.linker }}
+      CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.extra_targets }}
+      - name: Install cross linkers (linux)
+        if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+      - name: Set up Android NDK
+        if: matrix.android
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+      - name: Point cargo & cc-rs at the NDK
+        if: matrix.android
+        shell: bash
+        run: |
+          # 两套变量缺一不可：
+          # - CARGO_TARGET_*_LINKER 供 rustc 链接最终二进制；
+          # - CC_*/CXX_*/AR_* 供 cc-rs（ring 的构建脚本）编译 C/汇编——
+          #   它不认 cargo 的 linker 变量，找不到工具就直接报
+          #   "failed to find tool aarch64-linux-android-clang"。
+          BINROOT="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="$BINROOT/aarch64-linux-android21-clang"
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG"
+            echo "CC_aarch64-linux-android=$CLANG"
+            echo "CC_aarch64_linux_android=$CLANG"
+            echo "CXX_aarch64-linux-android=$CLANG++"
+            echo "CXX_aarch64_linux_android=$CLANG++"
+            echo "AR_aarch64-linux-android=$BINROOT/llvm-ar"
+            echo "AR_aarch64_linux_android=$BINROOT/llvm-ar"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p xorevia-app-atlas ${{ matrix.extra_targets && format('--target {0}', matrix.extra_targets) || '' }}
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p pkg
+          cp "${{ matrix.binpath }}/${{ matrix.bin }}" pkg/
+          cp README.md LICENSE pkg/
+          cp apps/app-atlas/config.example.toml pkg/ 2>/dev/null || true
+          zip -r "xorevia-${{ github.ref_name }}-${{ matrix.target }}.zip" pkg
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item "${{ matrix.binpath }}/${{ matrix.bin }}" pkg/
+          Copy-Item README.md, LICENSE pkg/
+          if (Test-Path apps/app-atlas/config.example.toml) {
+            Copy-Item apps/app-atlas/config.example.toml pkg/
+          }
+          Compress-Archive -Path pkg/* -DestinationPath "xorevia-${{ github.ref_name }}-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: xorevia-*.zip
+
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          sync: rsync
+          copyback: true
+          prepare: |
+            pkg install -y rust zip
+      - name: Build & package (inside FreeBSD VM)
+        shell: freebsd {0}
+        run: |
+          cargo build --release -p xorevia-app-atlas
+          mkdir -p pkg
+          cp target/release/xorevia pkg/
+          cp README.md LICENSE pkg/
+          cp apps/app-atlas/config.example.toml pkg/ 2>/dev/null || true
+          zip -r "xorevia-${{ github.ref_name }}-freebsd_amd64.zip" pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-freebsd_amd64
+          path: xorevia-*.zip
+
+  openbsd:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/openbsd-vm@v1
+        with:
+          usesh: true
+          sync: rsync
+          copyback: true
+          prepare: |
+            pkg_add rust zip
+      - name: Build & package (inside OpenBSD VM)
+        shell: openbsd {0}
+        run: |
+          cargo build --release -p xorevia-app-atlas
+          mkdir -p pkg
+          cp target/release/xorevia pkg/
+          cp README.md LICENSE pkg/
+          cp apps/app-atlas/config.example.toml pkg/ 2>/dev/null || true
+          zip -r "xorevia-${{ github.ref_name }}-openbsd_amd64.zip" pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-openbsd_amd64
+          path: xorevia-*.zip
+
+  publish-release:
+    needs: [build, freebsd, openbsd]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Generate sha256 checksums (frp 风格，逐资产可校验)
+        shell: bash
+        run: |
+          cd dist
+          sha256sum *.zip > xorevia-checksums-sha256.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/xorevia-checksums-sha256.txt
+          generate_release_notes: true

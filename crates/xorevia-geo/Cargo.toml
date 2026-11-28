@@ -1,0 +1,26 @@
+[package]
+name = "xorevia-geo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：geo 与 map（按地址段或变量值查表求值，Nginx ngx_http_geo_module / ngx_http_map_module 的等价物）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_geo"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-vars = { workspace = true }
+# `map` 的正则键（`~` / `~*`）：本仓自带的零依赖正则引擎
+xorevia-regex = { workspace = true }
+# CIDR 解析与匹配只此一份（acl 的 net 模块不带 path-rules/dynamic-list，开销极小）
+xorevia-acl = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "xorevia-realip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：可信代理场景下还原客户端真实 IP（set_real_ip_from / real_ip_header / real_ip_recursive）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_realip"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+# CIDR 解析与匹配只此一份（xorevia-acl 的 net 模块不带 path-rules/dynamic-list，开销极小）
+xorevia-acl = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

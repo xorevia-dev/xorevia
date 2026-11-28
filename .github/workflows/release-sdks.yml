@@ -1,0 +1,47 @@
+name: Release SDKs
+
+# 打 `sdk-v*` 标签时产出 SDK 发布资产：C++ 头文件包 + sha256 校验文件，
+# 挂到 GitHub Release（Node 走 publish-npm，Go 走 `clients/go/v*` 模块标签）。
+on:
+  push:
+    tags: ["sdk-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  cpp-headers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package C++ header-only client
+        shell: bash
+        run: |
+          mkdir -p pkg
+          cp -r clients/cpp/include pkg/
+          cp clients/cpp/README.md clients/cpp/LICENSE pkg/ 2>/dev/null || true
+          zip -r "xorevia-cpp-${{ github.ref_name }}.zip" pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-cpp-headers
+          path: xorevia-cpp-*.zip
+
+  publish-release:
+    needs: [cpp-headers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Generate sha256 checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum *.zip > xorevia-checksums-sha256.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/xorevia-checksums-sha256.txt
+          generate_release_notes: true

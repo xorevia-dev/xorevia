@@ -1,0 +1,26 @@
+[package]
+name = "xorevia-auth-request"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Xorevia 组件：子请求鉴权（Nginx ngx_http_auth_request_module 的等价物）"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "xorevia_auth_request"
+path = "src/lib.rs"
+
+[dependencies]
+xorevia-core = { workspace = true }
+xorevia-middleware = { workspace = true }
+# 子请求鉴权超时：鉴权端点挂起时 fail-closed，不能让原请求无限等待。
+tokio = { workspace = true }
+
+[dev-dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,44 @@
+{
+  "name": "@xorevia-dev/client",
+  "version": "0.0.1-alpha.1",
+  "description": "Official JavaScript/TypeScript client for the Xorevia web framework (zero runtime dependencies)",
+  "license": "MIT",
+  "homepage": "https://www.xorevia.net",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/client.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xorevia-dev/xorevia-atlas.git",
+    "directory": "clients/node"
+  },
+  "keywords": [
+    "xorevia",
+    "http",
+    "client",
+    "rest",
+    "sdk"
+  ],
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}
