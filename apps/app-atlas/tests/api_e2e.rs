@@ -222,7 +222,7 @@ async fn frontend_routes_are_served_from_web_dir() {
     // 不从 index.html 解析引用：RSC payload 里同样会出现 `/_next/static/` 前缀，
     // 后面跟着转义文本，整段当 URL 发出去会拼出非法请求行。
     let chunks = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../xorevia-core/frontend/web/_next/static/chunks");
+        .join("../../frontend/web/_next/static/chunks");
     let chunk = std::fs::read_dir(&chunks)
         .unwrap_or_else(|e| panic!("应能读取 {}: {e}", chunks.display()))
         .flatten()
