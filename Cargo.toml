@@ -24,7 +24,7 @@ homepage = "https://www.xorevia.net"
 # 它是相对各 crate 清单目录解析的。工作区根就是仓库根，`crates/*` 与 `apps/*` 的清单
 # 目录距仓库根两层，各自写 `../../README.md`（2026-11-28 修正：原 `../../../README.md`
 # 指向了仓库外，`cargo publish` 直接报 "readme ... does not appear to exist"）。
-# repository 暂留空：公开仓库地址尚未作为发布元数据确认；homepage 使用项目域名。
+repository = "https://github.com/xorevia-dev/xorevia"
 keywords = ["http", "web", "framework", "server", "async"]
 categories = ["web-programming::http-server"]
 

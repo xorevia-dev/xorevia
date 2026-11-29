@@ -1,6 +1,7 @@
 [package]
 name = "xorevia"
 version = "0.0.1-alpha.2"
+repository.workspace = true
 edition = "2024"
 rust-version = "1.97"
 description = "自研 HTTP 内核的高性能 Rust Web 开发框架：/ 托管前端静态资源，/api 为后端预留接口"

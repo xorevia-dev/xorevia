@@ -1,11 +1,11 @@
 [package]
 name = "xorevia-app-shared"
 version = "0.0.1-alpha.2"
+repository.workspace = true
 publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-repository = "https://github.com/xorevia-dev/xorevia-core"
 description = "三个发行版（独立版 / 内嵌版 / web 管理版）共享的装配与路由：改一处，三个发行版同时生效"
 
 # 为什么要有这一层：三个发行版的差异只在"怎么起进程、谁持有 main"，
