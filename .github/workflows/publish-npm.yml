@@ -1,10 +1,12 @@
 name: Publish npm
 
-# 打 `node-client-v*` 标签时发布 Node SDK 到 npm。
+# 打 `node-client-v*` 标签时发布 Node SDK 到 npm；也可手动触发（标签发失败后
+# 不必删标签重推，直接 Run workflow 即可续发）。
 # 需要在仓库 Secrets 配置 NPM_TOKEN（npmjs.com → Access Tokens → Publish）。
 on:
   push:
     tags: ["node-client-v*"]
+  workflow_dispatch:
 
 permissions:
   id-token: write   # npm provenance
