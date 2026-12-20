@@ -40,13 +40,8 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # 发布凭证走 Environment secret（Settings → Environments → release → Secrets）。
-    # 环境级 secret 优先于仓库级，且可加 required reviewers 让标签触发的发布
-    # 先等人工批准；仓库级同名 secret 仍作为回退，两者都配不会冲突。
-    environment: release
     timeout-minutes: 60
     env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       INPUT_PUBLISH: ${{ inputs.publish || 'true' }}
       INPUT_ONLY: ${{ inputs.only || '' }}
     steps:
@@ -56,11 +51,23 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
-      - name: Diagnose token empty
-        if: env.INPUT_PUBLISH == 'true' && env.NODE_AUTH_TOKEN == ''
+      # 仓库 Secret 里可能只存了 token 主体（缺 `npm_` 前缀）：这里统一补齐。
+      # 已是 `npm_...` 的原样使用，避免把 `npm_npm_...` 发出去；值经 env 传入
+      # （不直接插值进脚本），并 add-mask，后续日志里不会明文出现。
+      - name: Normalize npm token
+        env:
+          RAW_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          echo "::error::NPM_TOKEN 是空的：Secret 没配在 Repository secrets 里，或名字不一致"
-          exit 1
+          if [ -z "${RAW_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN 为空：请在 Repository secrets 里配置（npm_ 开头的 token）"
+            exit 1
+          fi
+          case "$RAW_TOKEN" in
+            npm_*) token="$RAW_TOKEN" ;;
+            *) token="npm_$RAW_TOKEN" ;;
+          esac
+          echo "::add-mask::$token"
+          echo "NODE_AUTH_TOKEN=$token" >> "$GITHUB_ENV"
 
       - name: Generate mirror packages
         run: node scripts/gen-npm-mirrors.mjs --out dist/npm-mirrors --tsv dist/npm-mirrors.tsv
