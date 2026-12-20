@@ -40,6 +40,10 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # 发布凭证走 Environment secret（Settings → Environments → release → Secrets）。
+    # 环境级 secret 优先于仓库级，且可加 required reviewers 让标签触发的发布
+    # 先等人工批准；仓库级同名 secret 仍作为回退，两者都配不会冲突。
+    environment: release
     timeout-minutes: 60
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

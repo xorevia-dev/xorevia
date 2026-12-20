@@ -37,6 +37,9 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # 发布凭证走 Environment secret（Settings → Environments → release → Secrets）；
+    # 环境级优先于仓库级，可加 required reviewers 让发布先等人工批准。
+    environment: release
     timeout-minutes: 300
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
