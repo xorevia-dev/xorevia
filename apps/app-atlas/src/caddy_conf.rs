@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::config::proxy::{LocationMatch, ProxyRoute, ProxySection};
-use crate::config::{StandaloneConfig, StaticSection, TlsSection};
+use crate::config::{read_config_capped, StandaloneConfig, StaticSection, TlsSection};
 
 /// 一条 Caddyfile 指令（已去掉注释与缩进）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,8 +79,9 @@ fn load_lines(path: &Path, base: &Path, seen: &mut HashSet<PathBuf>) -> Result<V
     if !seen.insert(canonical.clone()) {
         return Err(format!("Caddyfile import 循环: {}", path.display()));
     }
-    let raw = std::fs::read_to_string(&canonical)
-        .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    // 与 TOML/nginx 同一道闸：读前量长度，超 8 MiB 直接拒绝——误把日志/数据
+    // 文件当 Caddyfile 喂进来时不能在启动期一次性吃满内存（OOM 是 abort）。
+    let raw = read_config_capped(&canonical, |e| format!("读取 {} 失败: {e}", path.display()))?;
     let mut out = Vec::new();
     for line in parse(&raw)? {
         if line.tokens.first().map(String::as_str) == Some("import") {

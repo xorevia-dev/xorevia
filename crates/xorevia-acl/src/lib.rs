@@ -135,13 +135,36 @@ fn fold_path(path: &str) -> String {
     }
 }
 
+/// 按路由树同口径比较路径段（丢弃空段），避免 `//admin/x`、`/api//admin/x`
+/// 因字面前缀不匹配而绕过 `/admin` 规则。规则尾部的 `/` 不改变段语义。
+#[cfg(feature = "path-rules")]
+fn path_prefix_matches(path: &str, prefix: &str) -> bool {
+    let mut actual = path.split('/').filter(|s| !s.is_empty());
+    let mut expected = prefix.split('/').filter(|s| !s.is_empty());
+    loop {
+        match (expected.next(), actual.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(want), Some(got)) if want == got => continue,
+            (Some(_), Some(_)) => return false,
+        }
+    }
+}
+
+#[cfg(feature = "path-rules")]
+fn path_segments_equal(path: &str, expected: &str) -> bool {
+    let actual: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let want: Vec<&str> = expected.split('/').filter(|s| !s.is_empty()).collect();
+    actual == want
+}
+
 #[cfg(feature = "path-rules")]
 impl PathMatch {
     fn matches(&self, path: &str) -> bool {
         let p = fold_path(path);
         match self {
-            PathMatch::Exact(s) => p == fold_path(s),
-            PathMatch::Prefix(s) => p.starts_with(&fold_path(s)),
+            PathMatch::Exact(s) => path_segments_equal(&p, &fold_path(s)),
+            PathMatch::Prefix(s) => path_prefix_matches(&p, &fold_path(s)),
             PathMatch::Suffix(s) => p.ends_with(&fold_path(s)),
         }
     }
@@ -829,6 +852,50 @@ mod tests {
         assert_eq!(
             suffix.judge(Some(peer), "/.env", "/.env", &HeaderMap::new()),
             Decision::Deny
+        );
+    }
+
+    #[cfg(feature = "path-rules")]
+    #[test]
+    fn empty_segments_cannot_bypass_exact_or_prefix_rules() {
+        let peer: IpAddr = "1.2.3.4".parse().unwrap();
+        let prefix = Acl::new()
+            .default_allow()
+            .add(Rule::deny().path_prefix("/admin"))
+            .unwrap();
+        for path in ["//admin/x", "/admin//x", "///admin/x"] {
+            assert_eq!(
+                prefix.judge(Some(peer), path, path, &HeaderMap::new()),
+                Decision::Deny,
+                "前缀规则必须与路由树一样忽略空段: {path}"
+            );
+        }
+        assert_eq!(
+            prefix.judge(Some(peer), "/administrator", "/administrator", &HeaderMap::new()),
+            Decision::Allow,
+            "段边界不能退化成字符串 starts_with"
+        );
+
+        let exact = Acl::new()
+            .default_allow()
+            .add(Rule::deny().path_exact("/admin"))
+            .unwrap();
+        let nested = Acl::new()
+            .default_allow()
+            .add(Rule::deny().path_prefix("/api/admin"))
+            .unwrap();
+        assert_eq!(
+            nested.judge(Some(peer), "/api//admin/x", "/api//admin/x", &HeaderMap::new()),
+            Decision::Deny,
+            "前缀中间的空段也必须与路由分段一致"
+        );
+        assert_eq!(
+            exact.judge(Some(peer), "//admin", "//admin", &HeaderMap::new()),
+            Decision::Deny
+        );
+        assert_eq!(
+            exact.judge(Some(peer), "/admin/x", "/admin/x", &HeaderMap::new()),
+            Decision::Allow
         );
     }
 

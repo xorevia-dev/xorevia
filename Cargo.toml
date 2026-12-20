@@ -10,12 +10,10 @@ resolver = "2"
 members = ["crates/*", "apps/app-shared", "apps/app-atlas", "apps/app-lyra"]
 # 默认发行版 = 独立版：裸跑 `cargo run` 起的是那个像 nginx 一样的单二进制。
 default-members = ["apps/app-atlas"]
-# 默认发行版 = 独立版：在工作区根 `src/` 裸跑 `cargo run` / `cargo build` / `cargo test` 只作用于它；
+# 默认发行版 = 独立版：在工作区根 `xorevia/` 裸跑 `cargo run` / `cargo build` / `cargo test` 只作用于它；
 # 全工作区命令必须显式加 `--workspace`（或 `-p <package>`），否则测不到框架与其它发行版。
-# 纯框架工作区：裸跑 cargo test 覆盖全部组件 crate
 
 [workspace.package]
-version = "0.0.1-alpha.2"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -60,73 +58,75 @@ missing_const_for_thread_local = "allow"
 # 门面：默认特性关掉，能力由三个整合包（lite/standard/full）决定。
 # xorevia-standard / xorevia-full 是工作区成员（crates/*），不是任何 crate 的依赖，
 # 所以不登记进 [workspace.dependencies]（登记了会报 unused workspace dependency）
-xorevia = { path = "crates/xorevia", version = "0.0.1-alpha.2", default-features = false }
-xorevia-lite = { path = "crates/xorevia-lite", version = "0.0.1-alpha.2" }
+xorevia = { path = "crates/xorevia", version = "0.0.1-alpha.3", default-features = false }
+xorevia-lite = { path = "crates/xorevia-lite", version = "0.0.1-alpha.3" }
 # 组件 crate 随切分逐个登记（path 依赖不存在会让工作区解析失败）
-xorevia-core = { path = "crates/xorevia-core", version = "0.0.1-alpha.2" }
-xorevia-telemetry = { path = "crates/xorevia-telemetry", version = "0.0.1-alpha.2" }
-xorevia-middleware = { path = "crates/xorevia-middleware", version = "0.0.1-alpha.2" }
-xorevia-trace = { path = "crates/xorevia-trace", version = "0.0.1-alpha.2" }
-xorevia-compress = { path = "crates/xorevia-compress", version = "0.0.1-alpha.2", default-features = false }
-xorevia-cors = { path = "crates/xorevia-cors", version = "0.0.1-alpha.2" }
-xorevia-ratelimit = { path = "crates/xorevia-ratelimit", version = "0.0.1-alpha.2" }
-xorevia-guard = { path = "crates/xorevia-guard", version = "0.0.1-alpha.2" }
-xorevia-secure = { path = "crates/xorevia-secure", version = "0.0.1-alpha.2" }
-xorevia-breaker = { path = "crates/xorevia-breaker", version = "0.0.1-alpha.2" }
-xorevia-handler = { path = "crates/xorevia-handler", version = "0.0.1-alpha.2" }
-xorevia-multipart = { path = "crates/xorevia-multipart", version = "0.0.1-alpha.2" }
-xorevia-router = { path = "crates/xorevia-router", version = "0.0.1-alpha.2" }
-xorevia-tls = { path = "crates/xorevia-tls", version = "0.0.1-alpha.2" }
-xorevia-h2 = { path = "crates/xorevia-h2", version = "0.0.1-alpha.2" }
-xorevia-h3 = { path = "crates/xorevia-h3", version = "0.0.1-alpha.2" }
-xorevia-sse = { path = "crates/xorevia-sse", version = "0.0.1-alpha.2" }
-xorevia-rt = { path = "crates/xorevia-rt", version = "0.0.1-alpha.2" }
-xorevia-ws = { path = "crates/xorevia-ws", version = "0.0.1-alpha.2" }
-xorevia-static = { path = "crates/xorevia-static", version = "0.0.1-alpha.2" }
+xorevia-core = { path = "crates/xorevia-core", version = "0.0.1-alpha.3" }
+xorevia-telemetry = { path = "crates/xorevia-telemetry", version = "0.0.1-alpha.3" }
+xorevia-middleware = { path = "crates/xorevia-middleware", version = "0.0.1-alpha.3" }
+xorevia-trace = { path = "crates/xorevia-trace", version = "0.0.1-alpha.3" }
+xorevia-compress = { path = "crates/xorevia-compress", version = "0.0.1-alpha.3", default-features = false }
+xorevia-cors = { path = "crates/xorevia-cors", version = "0.0.1-alpha.3" }
+xorevia-ratelimit = { path = "crates/xorevia-ratelimit", version = "0.0.1-alpha.3" }
+xorevia-guard = { path = "crates/xorevia-guard", version = "0.0.1-alpha.3" }
+xorevia-secure = { path = "crates/xorevia-secure", version = "0.0.1-alpha.3" }
+xorevia-breaker = { path = "crates/xorevia-breaker", version = "0.0.1-alpha.3" }
+xorevia-handler = { path = "crates/xorevia-handler", version = "0.0.1-alpha.3" }
+xorevia-multipart = { path = "crates/xorevia-multipart", version = "0.0.1-alpha.3" }
+xorevia-router = { path = "crates/xorevia-router", version = "0.0.1-alpha.3" }
+xorevia-tls = { path = "crates/xorevia-tls", version = "0.0.1-alpha.3" }
+xorevia-h2 = { path = "crates/xorevia-h2", version = "0.0.1-alpha.3" }
+xorevia-h3 = { path = "crates/xorevia-h3", version = "0.0.1-alpha.3" }
+xorevia-sse = { path = "crates/xorevia-sse", version = "0.0.1-alpha.3" }
+xorevia-rt = { path = "crates/xorevia-rt", version = "0.0.1-alpha.3" }
+xorevia-ws = { path = "crates/xorevia-ws", version = "0.0.1-alpha.3" }
+xorevia-static = { path = "crates/xorevia-static", version = "0.0.1-alpha.3" }
 # 访问控制：门面只按 feature 逐层打开（IP-only 是 `access` 的基线）
-xorevia-acl = { path = "crates/xorevia-acl", version = "0.0.1-alpha.2", default-features = false }
+xorevia-acl = { path = "crates/xorevia-acl", version = "0.0.1-alpha.3", default-features = false }
 # 变量求值与 geo/map 查表（Nginx 变量体系的代码化等价物）
-xorevia-vars = { path = "crates/xorevia-vars", version = "0.0.1-alpha.2" }
-xorevia-geo = { path = "crates/xorevia-geo", version = "0.0.1-alpha.2" }
-xorevia-errors = { path = "crates/xorevia-errors", version = "0.0.1-alpha.2" }
-xorevia-accesslog = { path = "crates/xorevia-accesslog", version = "0.0.1-alpha.2" }
-xorevia-vhost = { path = "crates/xorevia-vhost", version = "0.0.1-alpha.2" }
-xorevia-basic-auth = { path = "crates/xorevia-basic-auth", version = "0.0.1-alpha.2" }
-xorevia-proxy = { path = "crates/xorevia-proxy", version = "0.0.1-alpha.2" }
+xorevia-vars = { path = "crates/xorevia-vars", version = "0.0.1-alpha.3" }
+xorevia-geo = { path = "crates/xorevia-geo", version = "0.0.1-alpha.3" }
+xorevia-errors = { path = "crates/xorevia-errors", version = "0.0.1-alpha.3" }
+xorevia-accesslog = { path = "crates/xorevia-accesslog", version = "0.0.1-alpha.3" }
+xorevia-vhost = { path = "crates/xorevia-vhost", version = "0.0.1-alpha.3" }
+xorevia-basic-auth = { path = "crates/xorevia-basic-auth", version = "0.0.1-alpha.3" }
+xorevia-proxy = { path = "crates/xorevia-proxy", version = "0.0.1-alpha.3" }
 # 邮件代理（POP3 / IMAP / SMTP）：协议内核自研，协议默认全开，TLS 由 `tls` feature 决定
-xorevia-mail = { path = "crates/xorevia-mail", version = "0.0.1-alpha.2" }
-xorevia-headers = { path = "crates/xorevia-headers", version = "0.0.1-alpha.2" }
-xorevia-rewrite = { path = "crates/xorevia-rewrite", version = "0.0.1-alpha.2" }
-xorevia-realip = { path = "crates/xorevia-realip", version = "0.0.1-alpha.2" }
-xorevia-gunzip = { path = "crates/xorevia-gunzip", version = "0.0.1-alpha.2", default-features = false }
-xorevia-charset = { path = "crates/xorevia-charset", version = "0.0.1-alpha.2" }
-xorevia-split-clients = { path = "crates/xorevia-split-clients", version = "0.0.1-alpha.2" }
-xorevia-empty-gif = { path = "crates/xorevia-empty-gif", version = "0.0.1-alpha.2" }
-xorevia-addition = { path = "crates/xorevia-addition", version = "0.0.1-alpha.2" }
-xorevia-sub-filter = { path = "crates/xorevia-sub-filter", version = "0.0.1-alpha.2" }
-xorevia-mirror = { path = "crates/xorevia-mirror", version = "0.0.1-alpha.2" }
-xorevia-auth-request = { path = "crates/xorevia-auth-request", version = "0.0.1-alpha.2" }
-xorevia-browser = { path = "crates/xorevia-browser", version = "0.0.1-alpha.2" }
-xorevia-secure-link = { path = "crates/xorevia-secure-link", version = "0.0.1-alpha.2" }
-xorevia-referer = { path = "crates/xorevia-referer", version = "0.0.1-alpha.2" }
-xorevia-regex = { path = "crates/xorevia-regex", version = "0.0.1-alpha.2" }
-xorevia-location = { path = "crates/xorevia-location", version = "0.0.1-alpha.2" }
-xorevia-gateway = { path = "crates/xorevia-gateway", version = "0.0.1-alpha.2", default-features = false }
-xorevia-userid = { path = "crates/xorevia-userid", version = "0.0.1-alpha.2" }
-xorevia-ssi = { path = "crates/xorevia-ssi", version = "0.0.1-alpha.2" }
-xorevia-proxy-cache = { path = "crates/xorevia-proxy-cache", version = "0.0.1-alpha.2" }
+xorevia-mail = { path = "crates/xorevia-mail", version = "0.0.1-alpha.3" }
+xorevia-headers = { path = "crates/xorevia-headers", version = "0.0.1-alpha.3" }
+xorevia-rewrite = { path = "crates/xorevia-rewrite", version = "0.0.1-alpha.3" }
+xorevia-realip = { path = "crates/xorevia-realip", version = "0.0.1-alpha.3" }
+xorevia-gunzip = { path = "crates/xorevia-gunzip", version = "0.0.1-alpha.3", default-features = false }
+xorevia-charset = { path = "crates/xorevia-charset", version = "0.0.1-alpha.3" }
+xorevia-split-clients = { path = "crates/xorevia-split-clients", version = "0.0.1-alpha.3" }
+xorevia-empty-gif = { path = "crates/xorevia-empty-gif", version = "0.0.1-alpha.3" }
+xorevia-addition = { path = "crates/xorevia-addition", version = "0.0.1-alpha.3" }
+xorevia-sub-filter = { path = "crates/xorevia-sub-filter", version = "0.0.1-alpha.3" }
+xorevia-mirror = { path = "crates/xorevia-mirror", version = "0.0.1-alpha.3" }
+xorevia-auth-request = { path = "crates/xorevia-auth-request", version = "0.0.1-alpha.3" }
+xorevia-browser = { path = "crates/xorevia-browser", version = "0.0.1-alpha.3" }
+xorevia-secure-link = { path = "crates/xorevia-secure-link", version = "0.0.1-alpha.3" }
+xorevia-referer = { path = "crates/xorevia-referer", version = "0.0.1-alpha.3" }
+xorevia-regex = { path = "crates/xorevia-regex", version = "0.0.1-alpha.3" }
+xorevia-location = { path = "crates/xorevia-location", version = "0.0.1-alpha.3" }
+xorevia-gateway = { path = "crates/xorevia-gateway", version = "0.0.1-alpha.3", default-features = false }
+xorevia-userid = { path = "crates/xorevia-userid", version = "0.0.1-alpha.3" }
+xorevia-ssi = { path = "crates/xorevia-ssi", version = "0.0.1-alpha.3" }
+xorevia-proxy-cache = { path = "crates/xorevia-proxy-cache", version = "0.0.1-alpha.3" }
 # 运维面板(/api/panel/**,system/monitor/sites/files + 回环闸门):2026-11-11 发行版合并时抽出
-xorevia-panel = { path = "crates/xorevia-panel", version = "0.0.1-alpha.2" }
+xorevia-panel = { path = "crates/xorevia-panel", version = "0.0.1-alpha.3" }
 # AI MCP 服务端(Model Context Protocol,Streamable HTTP,零第三方 SDK):2026-11-12 新增
-xorevia-mcp = { path = "crates/xorevia-mcp", version = "0.0.1-alpha.2" }
-xorevia-geoip = { path = "crates/xorevia-geoip", version = "0.0.1-alpha.2" }
-xorevia-dav = { path = "crates/xorevia-dav", version = "0.0.1-alpha.2" }
+xorevia-mcp = { path = "crates/xorevia-mcp", version = "0.0.1-alpha.3" }
+xorevia-geoip = { path = "crates/xorevia-geoip", version = "0.0.1-alpha.3" }
+xorevia-dav = { path = "crates/xorevia-dav", version = "0.0.1-alpha.3" }
 # 四层（nginx stream）组件：TCP/UDP 代理、upstream 均衡、proxy_protocol、ssl_preread
-xorevia-stream = { path = "crates/xorevia-stream", version = "0.0.1-alpha.2" }
+xorevia-stream = { path = "crates/xorevia-stream", version = "0.0.1-alpha.3" }
 # image_filter：纯 Rust 图像变换中间件（用户 2026-11-07 放行 image 依赖）
-xorevia-image-filter = { path = "crates/xorevia-image-filter", version = "0.0.1-alpha.2" }
+xorevia-image-filter = { path = "crates/xorevia-image-filter", version = "0.0.1-alpha.3" }
 # 自研 ACME 客户端：签名用 ring（已随 rustls 进依赖树），不引入第三方 HTTP 库
-xorevia-acme = { path = "crates/xorevia-acme", version = "0.0.1-alpha.2", default-features = false }
+xorevia-acme = { path = "crates/xorevia-acme", version = "0.0.1-alpha.3", default-features = false }
+# 中文语言包：编译期数据 crate，由门面 `i18n-zh` feature 选入（零运行时 IO）
+xorevia-i18n-zh = { path = "crates/xorevia-i18n-zh", version = "0.0.1-alpha.3", default-features = false }
 ring = { version = "0.17", default-features = false, features = ["std"] }
 
 tokio = { version = "1", features = [
@@ -176,12 +176,17 @@ rustls-webpki = { version = "0.103", default-features = false, features = [
 ] }
 socket2 = { version = "0.6", features = ["all"] }
 getrandom = { version = "0.4", features = ["std"] }
+# ACME 存储在 Unix 上用 O_NOFOLLOW 防止临时文件符号链接替换；仅该平台编译使用。
+libc = "0.2.191"
 # 面板账号与会话的持久化（rusqlite bundled：SQLite 编进二进制，静态 musl 产物不依赖系统库）
 rusqlite = "0.43.0"
 multer = { version = "3", features = ["tokio", "tokio-io"] }
 # image_filter：纯 Rust 图像编解码（用户 2026-11-07 批准放行，见 agent/交接-2026-11-09.md §5.1）
 # 只开本模块实际用到的四种格式，避免把整个解码矩阵拖进依赖树。
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# 静态资源热更新：notify 文件监听（仅 `watch` feature 挂载，默认不进依赖树）。
+# 这次是真实接线（watch 目录变更 → 精准 invalidate），不是历史上那个零实现的假 feature。
+notify = { version = "9", default-features = false }
 
 # 框架内核：单测在 lib 内部，release 优化统一在此
 [profile.release]

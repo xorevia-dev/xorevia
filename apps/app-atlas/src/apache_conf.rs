@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::proxy::{LocationMatch, ProxyRoute, ProxySection};
 use crate::config::{
-    ErrorPageRule, ErrorPageSection, StandaloneConfig, StaticSection, TlsSection,
+    read_config_capped, ErrorPageRule, ErrorPageSection, StandaloneConfig, StaticSection,
+    TlsSection,
 };
 
 /// 一条指令（块开始/结束以 `block: Some(...)` / `End` 表示）。
@@ -90,8 +91,9 @@ fn load_entries(path: &Path, base: &Path, seen: &mut HashSet<PathBuf>) -> Result
     if !seen.insert(canonical.clone()) {
         return Err(format!("httpd.conf Include 循环: {}", path.display()));
     }
-    let raw = std::fs::read_to_string(&canonical)
-        .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    // 与 TOML/nginx 同一道闸：读前量长度，超 8 MiB 直接拒绝——误把日志/数据
+    // 文件当 httpd.conf 喂进来时不能在启动期一次性吃满内存（OOM 是 abort）。
+    let raw = read_config_capped(&canonical, |e| format!("读取 {} 失败: {e}", path.display()))?;
     let mut out = Vec::new();
     for entry in parse(&raw)? {
         if let Entry::Directive { name, args, line } = &entry {
@@ -181,10 +183,14 @@ fn translate_entries(entries: &[Entry], _seen: &mut HashSet<PathBuf>) -> Result<
                         });
                     }
                     "ProxyPassReverse" => {
-                        // 只校验目标写法；路径改写由 ProxyPass 的 URI 语义承担。
-                        if args.is_empty() {
-                            return Err(format!("第 {line} 行: ProxyPassReverse 缺少目标"));
-                        }
+                        // 诚实性纪律（B-19）：这条指令改写上游响应里的
+                        // Location/Refresh；`ProxyPass` 只改请求路径，二者不等价。
+                        // 旧实现校验非空后静默丢弃，导入配置的运维会以为内部
+                        // 主机名已被隐藏，实际仍原样发给客户端。本仓已有
+                        // `proxy_redirect` 可做真正的响应Location改写，报错指路。
+                        return Err(format!(
+                            "第 {line} 行: ProxyPassReverse 暂不支持（请用 proxy_redirect 或路由级响应改写）"
+                        ));
                     }
                     "ErrorDocument" => {
                         if args.len() < 2 {

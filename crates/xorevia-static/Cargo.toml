@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-static"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,10 +20,14 @@ xorevia-core = { workspace = true }
 xorevia-handler = { workspace = true }
 xorevia-telemetry = { workspace = true }
 xorevia-compress = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
 tokio = { workspace = true }
 bytes = { workspace = true }
 [features]
 default = []
+# 静态资源热更新：监听已挂载目录，文件变更时精准失效缓存条目。
+# optional 依赖 + cfg 门控，默认关闭，行为零变化。
+watch = ["dep:notify"]
 # 自动 `Cache-Control` 头与 Range/206：真正的编译期开关（lib.rs 里有 cfg 判定点）。
 # 注意 `precompress` 不是 feature——预压缩变体只是"原样发送磁盘上的 .br/.gz"，
 # 不需要压缩编码器，属于运行时能力，由 `EngineConfig::precompressed` 控制。

@@ -2,8 +2,8 @@
 //!
 //! 自研 HTTP/1.1 内核的高性能 Rust Web 开发框架。
 //!
-//! - `/` 托管 `src/frontend/web/` 前端静态资源（Vue / Vite / Next.js export / 纯静态产物均可）
-//! - `/api` 为后端路由，框架与业务代码物理分离（`src/crates/xorevia` 与 `src/apps/`）
+//! - `/` 可托管 `frontend/web/` 前端静态资源（Vue / Vite / Next.js export / 纯静态产物均可）
+//! - `/api` 为后端路由，框架与业务代码物理分离（`crates/xorevia` 与 `apps/`）
 //! - 多线程 tokio 运行时 + 每连接任务 + 线程本地缓冲池 + 段前缀树路由
 //! - 全部能力按 Cargo feature 代码分离，`default-features = false` 可裁剪到最小内核
 //!
@@ -48,6 +48,7 @@
 
 pub mod app;
 pub mod handler;
+pub mod locale;
 pub mod middleware;
 pub use xorevia_router as router;
 pub use xorevia_rt as server;
@@ -60,6 +61,10 @@ pub use xorevia_core::{context, error, http, i18n, util};
 /// 自研 ACME 客户端（feature `acme`）。
 #[cfg(feature = "acme")]
 pub use xorevia_acme as acme;
+
+/// 中文语言包（feature `i18n-zh`）：静态表可直接 `xorevia::i18n::register_pack`。
+#[cfg(feature = "i18n-zh")]
+pub use xorevia_i18n_zh;
 // `#[macro_export]` 的宏挂在定义 crate 根：门面也需在根路径暴露，`xorevia::middleware_fn!` 才可用
 pub use xorevia_middleware::middleware_fn;
 pub use xorevia_telemetry as telemetry;
@@ -238,6 +243,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 能力包（`xorevia-h2` / `xorevia-h3` / `xorevia-mail` / `xorevia-stream`）的接线状态见 [`UNWIRED_EXTENSIONS`]。
 pub const FEATURES_ENABLED: &[&str] = &[
     cfg_flag("static-engine", cfg!(feature = "static-engine")),
+    cfg_flag("watch", cfg!(feature = "watch")),
+    cfg_flag("i18n-zh", cfg!(feature = "i18n-zh")),
     cfg_flag("cache-control", cfg!(feature = "cache-control")),
     cfg_flag("range", cfg!(feature = "range")),
     cfg_flag("compress", cfg!(feature = "compress")),
@@ -385,7 +392,6 @@ pub fn enabled_features() -> Vec<&'static str> {
 pub mod prelude {
     pub use crate::app::{App, NoState};
     pub use crate::error::{AppError, Result};
-    pub use crate::i18n;
     #[cfg(feature = "multipart")]
     pub use crate::handler::Multipart;
     pub use crate::handler::{
@@ -397,6 +403,8 @@ pub mod prelude {
         Body, HeaderMap, HeaderName, KnownHeader, Method, Request, Response, StatusCode, Uri,
         Version,
     };
+    pub use crate::i18n;
+    pub use crate::locale;
     pub use crate::middleware::middleware_fn;
     pub use crate::middleware::{self, Middleware, Next};
     pub use crate::router::Router;

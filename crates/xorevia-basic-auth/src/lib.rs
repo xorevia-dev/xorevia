@@ -38,6 +38,7 @@ use std::collections::HashMap;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
@@ -677,9 +678,9 @@ mod tests {
 
     #[test]
     fn excessive_kdf_work_is_rejected_at_load() {
-        let high_bcrypt = "u:$2y$11$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW";
-        let error = parse_entry(high_bcrypt).expect_err("cost=11 超过应用上限");
-        assert!(error.reason.contains("应用级上限 10"), "{error}");
+        let high_bcrypt = "u:$2y$13$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW";
+        let error = parse_entry(high_bcrypt).expect_err("cost=13 超过应用上限");
+        assert!(error.reason.contains("应用级上限 12"), "{error}");
 
         let high_rounds = "u:$6$rounds=100001$saltsalt$qFmFH.bQmmtXzyBY0s9v7Oicd2z4XSIecDzlB5KiA2/jctKu9YterLp8wwnSq.qc.eoxqOmSuNp2xS0ktL3nh/";
         let error = parse_entry(high_rounds).expect_err("rounds=100001 超过应用上限");
@@ -744,6 +745,31 @@ mod tests {
         assert!(!first.await.unwrap());
         assert!(!second.await.unwrap());
         assert_eq!(mw.blocking.available_permits(), 1, "任务结束后许可必须归还");
+    }
+
+    /// 审计 L-1：KDF 名额被占满时，排队的校验必须在 [`BasicAuth::ACQUIRE_TIMEOUT`]
+    /// 内以"失败"结束，而不是无限期挂起（旧行为：请求永远不返回，连接与
+    /// worker 被慢请求占死）。真实计时用例（约 5 秒）——tokio 未开 test-util，
+    /// 不能 pause 时钟。
+    #[tokio::test]
+    async fn saturated_permit_queue_times_out_instead_of_hanging() {
+        let creds =
+            Credentials::parse("bc:$2y$06$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW\n")
+                .unwrap();
+        let mw = BasicAuth::new(creds).max_blocking_verifications(1);
+        // 手工占死唯一名额
+        let _permit = mw.blocking.acquire().await.expect("名额应可获取");
+        let queued_mw = mw.clone();
+        let queued = tokio::spawn(async move { queued_mw.verify_async("bc", "any").await });
+        // 给足超时 + 调度余量：必须在这个窗口内拿到 false（=401），而不是到不了
+        let verdict = tokio::time::timeout(
+            BasicAuth::ACQUIRE_TIMEOUT + Duration::from_secs(5),
+            queued,
+        )
+        .await
+        .expect("排队校验必须超时返回，不能无限挂起")
+        .expect("任务应正常结束");
+        assert!(!verdict, "超时必须按校验失败处理（401 fail-closed）");
     }
 
     /// 手工计时基准：`cargo test -p xorevia-basic-auth timing_benchmark -- --ignored --nocapture`。
@@ -1061,9 +1087,11 @@ pub struct Entry {
 /// bcrypt cost 的应用级上限。
 ///
 /// cost=15 的单次校验已足以让攻击者用少量并发占满 CPU；本组件又必须为
-/// 未知用户执行同阶 dummy 校验，因此把上限收紧到 10。需要更高成本的文件
+/// 未知用户执行同阶 dummy 校验，因此把上限收紧到 12（审计 L-3：注释长期
+/// 自称"实用范围 ≤ 15"而常量却是 10，两者矛盾——取 12 作为折中：允许
+/// 运维在 10 之上再加两档，仍远离能占满 CPU 的 15+）。需要更高成本的文件
 /// 应在导入前由运维重新哈希，而不是让每个 HTTP worker 都承担 cost=31。
-pub(crate) const BCRYPT_APP_MAX_COST: u32 = 10;
+pub(crate) const BCRYPT_APP_MAX_COST: u32 = 12;
 
 /// 解析一行 htpasswd。空行与 `#` 注释行返回 `Ok(None)`。
 pub fn parse_entry(line: &str) -> std::result::Result<Option<Entry>, AuthError> {
@@ -1528,9 +1556,18 @@ impl BasicAuth {
         self
     }
 
+    /// 单次校验等待阻塞名额的上限（审计 L-1）：`acquire` 无超时会在
+    /// KDF 池被打满时让请求**无限期挂起**——既占住连接与 worker，又让
+    /// 攻击者用慢请求把服务拖死。超时按"校验失败"处理（401 fail-closed），
+    /// 合法用户重试即可，而攻击者拿不到任何额外的东西。
+    const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
     async fn verify_async(&self, user: &str, password: &str) -> bool {
-        let Ok(permit) = self.blocking.acquire().await else {
-            return false;
+        let permit = match tokio::time::timeout(Self::ACQUIRE_TIMEOUT, self.blocking.acquire()).await
+        {
+            Ok(Ok(permit)) => permit,
+            // 名额等待超时 / 信号量关闭 / 运行时关停：一律按校验失败处理
+            Ok(Err(_)) | Err(_) => return false,
         };
         let creds = Arc::clone(&self.creds);
         let user = user.to_string();

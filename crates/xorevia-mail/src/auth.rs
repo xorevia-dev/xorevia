@@ -38,6 +38,7 @@ struct Endpoint {
     port: u16,
     path: String,
     host_header: String,
+    #[cfg(feature = "tls")]
     server_name: String,
     tls: bool,
 }
@@ -124,6 +125,7 @@ impl AuthHttp {
         self
     }
 
+    #[cfg_attr(not(feature = "tls"), allow(unused_mut))] // 无 TLS 时只校验 https 并返回错误，不改配置。
     pub(crate) fn trusted_cas(mut self, cas: &[Vec<u8>]) -> Result<Self, AppError> {
         // 无 tls 构建遇到 https 端点必须在这里报错：静默丢掉信任锚 = 假开关
         #[cfg(feature = "tls")]
@@ -265,14 +267,35 @@ impl AuthHttp {
     }
 }
 
+/// 配置错误会把原始 URL 带进启动日志；userinfo 中的口令不能随之泄露。
+/// 只遮蔽 authority 中最后一个 `@` 之前的内容，保留主机、端口、路径与查询，
+/// 便于定位拼写错误。无 scheme 的坏输入也按同一规则处理。
+fn redact_endpoint_url(url: &str) -> String {
+    let (prefix, rest) = match url.find("://") {
+        Some(pos) => (&url[..pos + 3], &url[pos + 3..]),
+        None => ("", url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    format!(
+        "{prefix}***@{}{}",
+        &authority[at + 1..],
+        &rest[authority_end..]
+    )
+}
+
 fn parse_endpoint(url: &str) -> Result<Endpoint, AppError> {
+    let redacted = redact_endpoint_url(url);
     let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
         (false, rest)
     } else {
         return Err(AppError::Internal(format!(
-            "auth_http 只支持 http:// 或 https://（收到 {url}）"
+            "auth_http 只支持 http:// 或 https://（收到 {redacted}）"
         )));
     };
     let (authority, path) = match rest.find('/') {
@@ -280,19 +303,20 @@ fn parse_endpoint(url: &str) -> Result<Endpoint, AppError> {
         None => (rest, "/"),
     };
     let auth = split_authority(authority)
-        .ok_or_else(|| AppError::Internal(format!("auth_http 地址不合法: {url}")))?;
+        .ok_or_else(|| AppError::Internal(format!("auth_http 地址不合法: {redacted}")))?;
     if auth.bracketed && auth.port.is_none() {
         return Err(AppError::Internal(format!(
-            "auth_http 的 IPv6 地址必须带端口: {url}"
+            "auth_http 的 IPv6 地址必须带端口: {redacted}"
         )));
     }
     if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(AppError::Internal(format!(
-            "auth_http 路径含空白/控制字符: {url}"
+            "auth_http 路径含空白/控制字符: {redacted}"
         )));
     }
     Ok(Endpoint {
         host: auth.host.to_string(),
+        #[cfg(feature = "tls")]
         server_name: auth.host.to_string(),
         port: auth.port.unwrap_or(if tls { 443 } else { 80 }),
         path: path.to_string(),
@@ -480,6 +504,26 @@ mod tests {
         assert!(b.endpoint.tls);
         assert_eq!(b.endpoint.port, 443);
         assert_eq!(b.endpoint.path, "/");
+    }
+
+    #[test]
+    fn endpoint_errors_never_echo_userinfo_secrets() {
+        let detail = |url| match AuthHttp::new(url) {
+            Err(AppError::Internal(detail)) => detail,
+            other => panic!("期望内部配置错误，实际为 {other:?}"),
+        };
+
+        let raw = "http://admin:top-secret@127.0.0.1:bad/auth";
+        let text = detail(raw);
+        assert!(!text.contains("top-secret"), "{text}");
+        assert!(!text.contains("admin:"), "{text}");
+        assert!(text.contains("***@127.0.0.1:bad/auth"), "{text}");
+
+        let text = detail("http://admin:top-secret@[::1]/auth");
+        assert!(!text.contains("top-secret"), "{text}");
+
+        let text = detail("ftp://admin:top-secret@127.0.0.1/auth");
+        assert!(!text.contains("top-secret"), "{text}");
     }
 
     #[test]

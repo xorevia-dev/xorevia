@@ -207,6 +207,16 @@ fn decimal_into(n: u64, buf: &mut [u8; 20]) -> usize {
     i
 }
 
+/// 把 `n` 的十进制表示写进调用方提供的栈缓冲，返回有效数字切片（零分配）。
+///
+/// 与 `u64_to_bytes` 的分工：这里不分配，供"只需比较/查看数字"的热路径使用
+/// （例如响应准备阶段判断已声明的 `Content-Length` 是否已经是规范值）。
+#[inline]
+pub(crate) fn u64_digits(n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let i = decimal_into(n, buf);
+    &buf[i..]
+}
+
 /// 把 `n` 的十进制表示追加到 `dst`，不使用堆分配。
 pub fn push_u64(dst: &mut Vec<u8>, n: u64) {
     let mut buf = [0u8; 20];

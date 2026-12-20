@@ -1,8 +1,8 @@
 //! 元信息接口：版本、路由清单、运行环境。
 
+use serde_json::json;
 use xorevia::Json;
 use xorevia::prelude::*;
-use serde_json::json;
 
 use crate::state::AppState;
 
@@ -39,8 +39,7 @@ pub async fn index(State(app): State<AppState>) -> Json<serde_json::Value> {
         })
         .unwrap_or_default();
     Json(json!({
-        // 服务标识从请求侧拿实际生效值，而不是编译期常量：三个发行版会覆盖它
-        // （web 管理版叫 `xorevia-server`，另外两个用共享层默认的 `xorevia`）。
+        // 服务标识从请求侧拿实际生效值，而不是编译期常量：两个发行版都可以覆盖它。
         // 写死常量会让 `/api/info` 报一个 `Server:` 头里并没有的名字 —— 自述失实。
         "service": crate::state::service_name(),
         "framework": { "name": "xorevia", "version": xorevia::VERSION },

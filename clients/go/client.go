@@ -28,7 +28,11 @@ import (
 const DefaultBaseURL = "http://127.0.0.1:8080"
 
 // Version is the SDK version.
-const Version = "0.0.1-alpha.1"
+const Version = "0.0.1-alpha.3"
+
+// maxResponseBytes matches the C++ SDK's read cap: a hostile endpoint cannot
+// stream unlimited bytes into the caller within the request timeout window.
+const maxResponseBytes = 64 << 20
 
 // Error is a non-2xx response from the server.
 //
@@ -95,8 +99,30 @@ func NewClient(baseURL string) *Client {
 	return c
 }
 
-// WithTimeout replaces the underlying http.Client timeout.
+// String keeps configured credentials out of `%v` / `%+v` logs: Header is exported so callers
+// can mutate it, but a client object itself must never print an Authorization token.
+func (c *Client) String() string {
+	if c == nil {
+		return "<nil>"
+	}
+	headers := make(http.Header, len(c.Header))
+	for name, values := range c.Header {
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Proxy-Authorization") ||
+			strings.EqualFold(name, "Cookie") || strings.EqualFold(name, "X-Api-Key") {
+			headers.Set(name, "<redacted>")
+			continue
+		}
+		headers[name] = append([]string(nil), values...)
+	}
+	return fmt.Sprintf("xorevia.Client{BaseURL:%q, Header:%v}", redactURL(c.BaseURL), headers)
+}
+
+// WithTimeout replaces the underlying http.Client timeout. A non-positive duration would mean
+// "no timeout at all" in net/http — never let a misconfigured or attacker-influenced value do that.
 func (c *Client) WithTimeout(d time.Duration) *Client {
+	if d <= 0 {
+		d = time.Millisecond
+	}
 	c.HTTP.Timeout = d
 	return c
 }
@@ -142,9 +168,12 @@ func (c *Client) Raw(ctx context.Context, method, path string, body any, query u
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, &ConnectionError{Err: err}
+	}
+	if len(data) > maxResponseBytes {
+		return nil, &ConnectionError{Err: fmt.Errorf("response exceeds %d bytes", maxResponseBytes)}
 	}
 
 	decoded := decode(data)
@@ -181,7 +210,7 @@ func (c *Client) buildURL(_ context.Context, path string, query url.Values) (str
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return "", &ConnectionError{Err: fmt.Errorf("invalid URL %q: %w", raw, err)}
+		return "", &ConnectionError{Err: fmt.Errorf("invalid URL %q: %w", redactURL(raw), err)}
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", &ConnectionError{
@@ -190,7 +219,7 @@ func (c *Client) buildURL(_ context.Context, path string, query url.Values) (str
 	}
 	base, err := url.Parse(c.BaseURL)
 	if err != nil {
-		return "", &ConnectionError{Err: fmt.Errorf("invalid base URL %q: %w", c.BaseURL, err)}
+		return "", &ConnectionError{Err: fmt.Errorf("invalid base URL %q: %w", redactURL(c.BaseURL), err)}
 	}
 	if parsed.Scheme != base.Scheme || parsed.Host != base.Host {
 		return "", &ConnectionError{
@@ -203,6 +232,21 @@ func (c *Client) buildURL(_ context.Context, path string, query url.Values) (str
 		parsed.RawQuery = mergeQuery(parsed.RawQuery, query)
 	}
 	return parsed.String(), nil
+}
+
+// redactURL removes userinfo before an address is included in an error.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid URL>"
+	}
+	if u.User != nil {
+		u.User = url.User("***")
+		// String 会把占位符编码成 %2A%2A%2A；只还原 userinfo 结尾的这一段，
+		// 不处理路径/查询中可能出现的相同转义。
+		return strings.Replace(u.Redacted(), "%2A%2A%2A@", "***@", 1)
+	}
+	return u.Redacted()
 }
 
 func mergeQuery(existing string, extra url.Values) string {

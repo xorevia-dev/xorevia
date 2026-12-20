@@ -20,7 +20,7 @@ use std::time::Instant;
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, timeout, timeout_at};
 
 use xorevia_core::error::AppError;
 use xorevia_core::http::encoder::{self, EncodeCtx};
@@ -69,9 +69,15 @@ struct Conn<S> {
     secure: bool,
     /// PROXY protocol 头是否已经处理完（只在开启该能力的连接上使用）
     proxy_done: bool,
+    /// 本连接的对端是否被 PROXY 头改写过（运维端点据此拒绝伪造回环）
+    proxy_rewritten: bool,
     /// 本连接已处理的请求数：既用于区分"首个请求"与 keep-alive 空闲，
     /// 也是 `max_keepalive_requests` 的计数依据
     requests: u64,
+    /// 连接建立时就把这些固定响应头值转成 `Bytes`：每请求只需一次引用计数
+    /// 递增，不再把同一个 `&str` 反复 `copy_from_slice` 成新的堆对象。
+    server_header: Option<Bytes>,
+    alt_svc: Option<Bytes>,
 }
 
 /// 本轮读取该用哪个时间窗口，以及超时后是按空闲退出还是回 408。
@@ -244,7 +250,16 @@ impl<S: Connection> Conn<S> {
             serial,
             secure,
             proxy_done: false,
+            proxy_rewritten: false,
             requests: 0,
+            server_header: cfg
+                .server_header
+                .as_deref()
+                .map(|s| Bytes::copy_from_slice(s.as_bytes())),
+            alt_svc: cfg
+                .alt_svc
+                .as_deref()
+                .map(|s| Bytes::copy_from_slice(s.as_bytes())),
         }
     }
 
@@ -288,7 +303,9 @@ impl<S: Connection> Conn<S> {
             #[cfg(feature = "h2")]
             if cfg.http2
                 && self.requests == 0
-                && self.try_h2_prior_knowledge(cfg, disp, shutdown).await
+                && self
+                    .try_h2_prior_knowledge(cfg, disp, shutdown, head_deadline.into())
+                    .await
             {
                 return;
             }
@@ -388,6 +405,9 @@ impl<S: Connection> Conn<S> {
                 // （第七轮 H-3 / 第九轮 T-1）；h2 一直就是按配置取，这里必须同口径。
                 trust_proxy: cfg.trust_proxy,
             });
+            req.extensions_mut().insert(xorevia_core::context::ProxyProtocolPeer(
+                self.proxy_rewritten,
+            ));
             req.extensions_mut()
                 .insert(xorevia_core::context::TlsEstablished(self.secure));
             self.requests += 1;
@@ -397,9 +417,12 @@ impl<S: Connection> Conn<S> {
                     serial: self.serial,
                     requests: self.requests,
                 });
-            req.extensions_mut().insert(xorevia_core::context::ServerName(
-                cfg.server_name.clone().unwrap_or_default(),
-            ));
+            // 未配置 server_name 时不需要往扩展表里塞一个空的 String：
+            // `$server_name` 的消费方本来就用 `unwrap_or_default()` 兜底。
+            if let Some(name) = cfg.server_name.as_deref() {
+                req.extensions_mut()
+                    .insert(xorevia_core::context::ServerName(name.to_string()));
+            }
             xorevia_core::stats::note_request();
 
             let method = req.method().clone();
@@ -495,6 +518,7 @@ impl<S: Connection> Conn<S> {
                                 local: self.local,
                                 serial: self.serial,
                                 secure: self.secure,
+                                proxy_rewritten: self.proxy_rewritten,
                             },
                             disp.clone(),
                             cfg,
@@ -549,13 +573,13 @@ impl<S: Connection> Conn<S> {
                 keep_alive,
             };
             let mut resp = resp;
-            if let Some(server) = cfg.server_header.as_deref() {
+            if let Some(server) = self.server_header.clone() {
                 resp.headers_mut()
                     .insert_if_absent(KnownHeader::Server, server);
             }
             // HTTP/3 端点存在时向 TLS 客户端宣告 Alt-Svc；明文上宣告不会被采用
             if self.secure
-                && let Some(alt) = cfg.alt_svc.as_deref()
+                && let Some(alt) = self.alt_svc.clone()
             {
                 let name = HeaderName::from_raw(Bytes::from_static(b"alt-svc"));
                 if !resp.headers().contains(&name) {
@@ -632,6 +656,10 @@ impl<S: Connection> Conn<S> {
                             return Err(StatusCode::BAD_REQUEST);
                         }
                         self.peer = src;
+                        // 即便这里已经拒绝"自称回环"，仍记下"对端来自 PROXY 头"：
+                        // 面板/MCP 的回环闸只认 socket 直连，内嵌宿主没有配置层
+                        // 的互斥检查，必须在运行时据此彻底拒绝运维端点。
+                        self.proxy_rewritten = true;
                     }
                     self.proxy_done = true;
                     return Ok(());
@@ -671,6 +699,7 @@ impl<S: Connection> Conn<S> {
         cfg: &ServerConfig,
         disp: &Arc<D>,
         shutdown: &Shutdown,
+        head_deadline: tokio::time::Instant,
     ) -> bool {
         use xorevia_h2::PrefaceMatch;
         loop {
@@ -689,6 +718,7 @@ impl<S: Connection> Conn<S> {
                             local: self.local,
                             serial: self.serial,
                             secure: self.secure,
+                            proxy_rewritten: self.proxy_rewritten,
                         },
                         disp.clone(),
                         cfg,
@@ -698,11 +728,15 @@ impl<S: Connection> Conn<S> {
                     .await;
                     return true;
                 }
-                PrefaceMatch::Incomplete => match self.fill(cfg.read_timeout).await {
-                    Ok(0) => return true,
-                    Ok(_) => continue,
-                    Err(_) => return true,
-                },
+                // 24 字节前言每收一字节都重起 read_timeout 会让客户端以
+                // "每 29 秒一字节"把连接钉住十几分钟；与头部阶段共用同一条
+                // 累计 head_deadline，单次读仍受 read_timeout 约束，取两者更小。
+                PrefaceMatch::Incomplete => {
+                    match timeout_at(head_deadline, self.fill(cfg.read_timeout)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return true,
+                        Ok(Ok(_)) => continue,
+                    }
+                }
             }
         }
     }
@@ -900,10 +934,14 @@ where
     use tokio::io::AsyncReadExt;
     const WINDOW: Duration = Duration::from_millis(80);
     const MAX_DRAIN: usize = 1 << 20;
+    // deadline 必须在循环外算一次：若把 80ms 套在每次 read 上，客户端每 79ms
+    // 滴一个字节就能把"有界排空"变成数十小时的连接占用（与头部阶段的
+    // drip 攻击同一形态）。字节上限继续兜底防止单次大流量写满缓冲。
+    let deadline = tokio::time::Instant::now() + WINDOW;
     let mut sink = [0u8; 8 * 1024];
     let mut drained = 0usize;
     while drained < MAX_DRAIN {
-        match timeout(WINDOW, io.read(&mut sink)).await {
+        match timeout_at(deadline, io.read(&mut sink)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => drained += n,
         }
@@ -1012,6 +1050,31 @@ mod tests {
         assert_eq!(
             head_deadline_window(c.keepalive_idle, false, deadline, expired),
             Some(c.keepalive_idle)
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_leftover_stops_at_the_cumulative_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        // 旧实现把 80ms 套在每次 read 上：对端每 20ms 滴一个字节就能
+        // 把"有界排空"拖成 64*20ms = 1.28s，足以钉住连接名额。
+        let (mut read_half, mut write_half) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            for _ in 0..64 {
+                if write_half.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let started = Instant::now();
+        drain_leftover(&mut read_half).await;
+        writer.abort();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "排空必须在 80ms 累计窗口内结束，实际 {:?}",
+            started.elapsed()
         );
     }
 

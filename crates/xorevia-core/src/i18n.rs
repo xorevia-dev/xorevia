@@ -111,6 +111,18 @@ impl LanguagePack {
         self
     }
 
+    /// 从静态 `(key, 文案)` 表构造语言包。
+    ///
+    /// 编译期语言包 crate（如 `xorevia-i18n-zh`）用它在二进制里携带译文：
+    /// 数据与代码一起编译，启动期没有文件读取，也不存在"语言包丢文件"的故障面。
+    pub fn from_pairs(locale: impl Into<Locale>, pairs: &[(&str, &str)]) -> Self {
+        let mut pack = Self::new(locale);
+        for (key, value) in pairs {
+            pack = pack.with(*key, *value);
+        }
+        pack
+    }
+
     /// 所属语言标签。
     pub fn locale(&self) -> &Locale {
         &self.locale
@@ -147,7 +159,9 @@ impl std::error::Error for LocaleError {}
 #[derive(Debug)]
 struct State {
     locale: Locale,
-    packs: HashMap<Locale, LanguagePack>,
+    // 内部键直接用规范化标签字符串：热路径可用 &str 查询，不必新增公共
+    // `Borrow<str> for Locale`，也不必为每次翻译克隆 Locale。
+    packs: HashMap<String, LanguagePack>,
 }
 
 fn state() -> &'static RwLock<State> {
@@ -172,7 +186,7 @@ fn read() -> std::sync::RwLockReadGuard<'static, State> {
 /// 注册（或替换）一份语言包。
 pub fn register_pack(pack: LanguagePack) -> Result<(), LocaleError> {
     let mut s = lock();
-    s.packs.insert(pack.locale().clone(), pack);
+    s.packs.insert(pack.locale().as_str().to_string(), pack);
     Ok(())
 }
 
@@ -185,9 +199,9 @@ pub fn locale() -> Locale {
 pub fn set_locale(tag: impl Into<Locale>) -> Result<(), LocaleError> {
     let wanted = tag.into();
     let mut s = lock();
-    if wanted.as_str() != DEFAULT_LOCALE
-        && !s.packs.contains_key(&wanted)
-        && !s.packs.contains_key(&Locale::new(wanted.language()))
+    if wanted.language() != DEFAULT_LOCALE
+        && !s.packs.contains_key(wanted.as_str())
+        && !s.packs.contains_key(wanted.language())
     {
         return Err(LocaleError::UnknownLocale(wanted.to_string()));
     }
@@ -198,7 +212,7 @@ pub fn set_locale(tag: impl Into<Locale>) -> Result<(), LocaleError> {
 /// 已注册的语言标签（含内置英文，按字典序）。
 pub fn available_locales() -> Vec<Locale> {
     let s = read();
-    let mut tags: Vec<Locale> = s.packs.keys().cloned().collect();
+    let mut tags: Vec<Locale> = s.packs.keys().cloned().map(Locale::from).collect();
     if !tags.iter().any(|l| l.as_str() == DEFAULT_LOCALE) {
         tags.push(Locale::new(DEFAULT_LOCALE));
     }
@@ -206,71 +220,89 @@ pub fn available_locales() -> Vec<Locale> {
     tags
 }
 
+/// 用当前语言翻译 key，并替换 `{name}` 占位符。
+///
+/// 框架自己生成的动态消息（如未匹配路由）必须走这里，而不是在源码里写死
+/// 某一种语言的句子——否则切了语言包，最常见的 404 仍然是原文。
+pub fn translate_with(key: &str, args: &[(&str, &str)]) -> String {
+    let mut text = translate(key);
+    for (name, value) in args {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
+
 /// 用当前语言翻译 key。
 pub fn translate(key: &str) -> String {
-    let current = locale();
-    translate_for(&current, key)
+    let s = read();
+    translate_locked(&s, &s.locale, key)
 }
 
 /// 用指定语言翻译 key；走完整回退链。
 pub fn translate_for(tag: &Locale, key: &str) -> String {
     let s = read();
-    let en = LanguagePack::english();
-    let mut chain = Vec::new();
-    chain.push(tag.clone());
-    if tag.language() != tag.as_str() {
-        chain.push(Locale::new(tag.language()));
-    }
-    if let Some(pack) = s.packs.get(tag) {
-        if let Some(extra) = &pack.fallback {
-            chain.push(extra.clone());
-        }
-    }
-    chain.push(Locale::new(DEFAULT_LOCALE));
+    translate_locked(&s, tag, key)
+}
 
-    for candidate in chain {
-        if candidate.as_str() == DEFAULT_LOCALE {
-            if let Some(v) = en.entries.get(key) {
-                return v.clone();
-            }
-        } else if let Some(v) = s.packs.get(&candidate).and_then(|p| p.entries.get(key)) {
-            return v.clone();
+/// 读锁只取一次；回退标签直接借用调用方或已注册语言包，避免每次翻译克隆标签、
+/// 分配 Vec，并为英文基线重建整张 HashMap。
+fn translate_locked(s: &State, tag: &Locale, key: &str) -> String {
+    if let Some(value) = pack_value(s, tag.as_str(), key) {
+        return value.to_string();
+    }
+    let language = tag.language();
+    if language != tag.as_str() {
+        if let Some(value) = pack_value(s, language, key) {
+            return value.to_string();
         }
+    }
+    // 与旧实现一致：额外 fallback 只从精确标签对应的包读取，不读基础语言包。
+    if let Some(extra) = s.packs.get(tag.as_str()).and_then(|p| p.fallback.as_ref()) {
+        if let Some(value) = pack_value(s, extra.as_str(), key) {
+            return value.to_string();
+        }
+    }
+    if let Some(value) = english_entry(key) {
+        return value.to_string();
     }
     key.to_string()
 }
 
+fn pack_value<'a>(s: &'a State, locale: &str, key: &str) -> Option<&'a str> {
+    // 旧实现对候选 `en` 也直接查内置英文，而不是已注册的 en 覆盖包。
+    if locale == DEFAULT_LOCALE {
+        english_entry(key)
+    } else {
+        s.packs.get(locale)?.entries.get(key).map(String::as_str)
+    }
+}
+
+fn english_entry(key: &str) -> Option<&'static str> {
+    ENGLISH_ENTRIES
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, value)| *value)
+}
+
+const ENGLISH_ENTRIES: &[(&str, &str)] = &[
+    ("error.not_found", "Resource not found"),
+    ("error.route_not_found", "Route not found: {method} {path}"),
+    ("error.method_not_allowed", "Method not allowed for this path"),
+    ("error.request_timeout", "Request timed out"),
+    ("error.payload_too_large", "Request body too large"),
+    ("error.uri_too_long", "Request URI too long"),
+    ("error.range_not_satisfiable", "Range not satisfiable"),
+    ("error.too_many_requests", "Too many requests"),
+    ("error.header_fields_too_large", "Request header too large"),
+    ("error.internal", "Internal server error"),
+    ("common.ok", "OK"),
+    ("common.cancel", "Cancel"),
+];
+
 impl LanguagePack {
     /// 内置英文包：框架所有对外错误消息的基线，始终可用。
     pub fn english() -> Self {
-        Self::new(DEFAULT_LOCALE)
-            .with("error.not_found", "Resource not found")
-            .with("error.method_not_allowed", "Method not allowed for this path")
-            .with("error.request_timeout", "Request timed out")
-            .with("error.payload_too_large", "Request body too large")
-            .with("error.uri_too_long", "Request URI too long")
-            .with("error.range_not_satisfiable", "Range not satisfiable")
-            .with("error.too_many_requests", "Too many requests")
-            .with("error.header_fields_too_large", "Request header too large")
-            .with("error.internal", "Internal server error")
-            .with("common.ok", "OK")
-            .with("common.cancel", "Cancel")
-    }
-
-    /// 内置中文包（默认不注册，调用方按需 `register_pack`）。
-    pub fn chinese() -> Self {
-        Self::new("zh")
-            .with("error.not_found", "资源不存在")
-            .with("error.method_not_allowed", "该路径不支持此方法")
-            .with("error.request_timeout", "请求超时")
-            .with("error.payload_too_large", "请求体超出限制")
-            .with("error.uri_too_long", "请求 URI 过长")
-            .with("error.range_not_satisfiable", "Range 超出资源范围")
-            .with("error.too_many_requests", "请求过于频繁")
-            .with("error.header_fields_too_large", "请求头过大")
-            .with("error.internal", "服务器内部错误")
-            .with("common.ok", "确定")
-            .with("common.cancel", "取消")
+        Self::from_pairs(DEFAULT_LOCALE, ENGLISH_ENTRIES)
     }
 }
 
@@ -293,11 +325,28 @@ mod tests {
     }
 
     #[test]
+    fn translate_with_substitutes_placeholders() {
+        assert_eq!(
+            translate_with(
+                "error.route_not_found",
+                &[("method", "GET"), ("path", "/missing")]
+            ),
+            "Route not found: GET /missing"
+        );
+        // 未知 key：原样返回 key，不因占位符替换失败而 panic。
+        assert_eq!(
+            translate_with("i18n.test.missing.key", &[("x", "1")]),
+            "i18n.test.missing.key"
+        );
+    }
+
+    #[test]
     fn registered_pack_overrides_english_and_falls_back_to_base_language() {
         register_pack(
-            LanguagePack::chinese()
+            LanguagePack::new("zh")
                 .with("i18n.test.greeting", "你好")
-                .with("i18n.test.only_base", "基础语言"),
+                .with("i18n.test.only_base", "基础语言")
+                .with("error.not_found", "资源不存在"),
         )
         .unwrap();
         assert_eq!(
@@ -312,6 +361,50 @@ mod tests {
             translate_for(&Locale::new("zh-CN"), "error.not_found"),
             "资源不存在"
         );
+    }
+
+    #[test]
+    fn fallback_precedence_and_english_baseline_are_unchanged() {
+        register_pack(
+            LanguagePack::new("qp-RR")
+                .with_fallback("qr")
+                .with("i18n.test.exact", "exact"),
+        )
+        .unwrap();
+        register_pack(
+            LanguagePack::new("qp")
+                .with("i18n.test.exact", "base")
+                .with("i18n.test.base_wins", "base"),
+        )
+        .unwrap();
+        register_pack(
+            LanguagePack::new("qr")
+                .with("i18n.test.exact", "extra")
+                .with("i18n.test.base_wins", "extra")
+                .with("i18n.test.extra_only", "extra"),
+        )
+        .unwrap();
+
+        let tag = Locale::new("qp-RR");
+        assert_eq!(translate_for(&tag, "i18n.test.exact"), "exact");
+        assert_eq!(translate_for(&tag, "i18n.test.base_wins"), "base");
+        assert_eq!(translate_for(&tag, "i18n.test.extra_only"), "extra");
+        assert_eq!(translate_for(&tag, "error.not_found"), "Resource not found");
+        assert_eq!(translate_for(&tag, "i18n.test.unknown"), "i18n.test.unknown");
+
+        let english = LanguagePack::english();
+        assert_eq!(english.entries.len(), ENGLISH_ENTRIES.len());
+        for (key, expected) in ENGLISH_ENTRIES {
+            assert_eq!(english.entries.get(*key).map(String::as_str), Some(*expected));
+        }
+    }
+
+    #[test]
+    fn english_regional_variants_use_the_builtin_fallback() {
+        set_locale("en-GB").expect("英语地区变体应直接可用");
+        assert_eq!(locale().as_str(), "en-GB");
+        assert_eq!(translate("error.not_found"), "Resource not found");
+        set_locale(DEFAULT_LOCALE).expect("恢复英文");
     }
 
     #[test]

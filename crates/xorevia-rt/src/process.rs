@@ -77,7 +77,17 @@ fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     }
     let tmp = temp_path(path);
     let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        // pid 与 ctl 文件里是"控制通道端口/认证线索"：常规 umask 022 下
+        // File::create 会留下 0644，同机低权用户可直接接管 -s reload/stop。
+        // create_new 同时挡住预建 symlink 的写入竞争。
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(content)?;
         f.flush()?;
         f.sync_all()?; // 先落盘再 rename，避免"文件换了但内容还没刷"
@@ -737,6 +747,28 @@ mod tests {
         let pf = PidFile::create(&path).unwrap();
         pf.write().unwrap(); // 再写一次应原子覆盖，而不是残留半截内容
         assert_eq!(pf.read().unwrap(), std::process::id());
+        drop(pf);
+        cleanup(&path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pidfile_and_ctl_file_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = unique_path("perms");
+        cleanup(&path);
+        let pf = PidFile::create(&path).unwrap();
+        pf.write().unwrap();
+        let server = ControlServer::bind(&path).await.unwrap();
+        for p in [path.clone(), ctl_path(&path)] {
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{} 必须只有所有者可读写",
+                p.display()
+            );
+        }
+        drop(server);
         drop(pf);
         cleanup(&path);
     }

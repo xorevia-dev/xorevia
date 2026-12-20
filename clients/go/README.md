@@ -1,3 +1,9 @@
+<p align="center">
+  <img src="https://resources.xorevia.net/ico/xorevia.png" alt="Xorevia" width="96" />
+</p>
+
+English | [简体中文](README_ZH.md)
+
 # xorevia-client (Go)
 
 Official Go client for the **Xorevia** web framework.

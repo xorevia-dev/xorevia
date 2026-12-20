@@ -1,24 +1,23 @@
-//! 三个发行版共享的装配层（库形态）。
+//! 两个发行版共享的装配层（库形态）。
 //!
-//! 为什么单独抽这一层：本项目现在有三个发行形态，差异只在启动方式——
+//! 为什么单独抽这一层：本项目现在有两个发行形态，差异只在启动方式——
 //!
 //! | 发行版 | 过程形态 | 谁持有 `main` |
 //! |--------|----------|--------------|
-//! | [`app`](../app/index.html)（web 管理版） | 独立进程 + 托管前端产物 | 本 crate 的 `build()` |
 //! | `app-atlas`（独立版） | 单二进制、像 nginx 一样命令行起服务 | 独立版自己的 `main.rs` |
 //! | `app-lyra`（内嵌版） | 被宿主程序链接进来，无进程控制权 | 宿主进程 |
 //!
 //! 而**业务路由、状态、中间件顺序、静态挂载规则、观测端点必须只有一份**：
-//! 否则同一套 `/api` 语义在三个二进制里各自漂移，改一个接口要改三处。
-//! 因此三个发行版都通过 [`build`] 拿到同一个 `App`，只在监听/运行方式上分叉。
+//! 否则同一套 `/api` 语义在两个二进制里各自漂移，改一个接口要改两处。
+//! 因此两个发行版都通过 [`build`] 拿到同一个 `App`，只在监听/运行方式上分叉。
 //!
 //! 配置约定：框架不读配置文件，所有可调项都写在这里，改代码即改配置。
 //! 能力裁剪：`default-features = false` 得到纯内核，关掉的功能对应的装配代码会被
 //! `cfg` 自动剔除，不需要手工删代码。
 //!
 //! 路由约定：`/api/**` 走后端，其余全部交给前端静态资源（若启用 static-engine）。
-//! 与 web 管理版的差别：**独立版默认不挂静态引擎**（它只做 API 服务），
-//! 要托管前端时由调用方显式 `serve_engine` 或直接改用 web 管理版。
+//! 独立版默认不挂静态引擎（它只做 API 服务），由 `[static] enabled = true` 显式开启；
+//! 内嵌版默认挂载静态引擎，也可选择 `StaticMode::Disabled`。
 
 // 共享层的框架依赖键为 xorevia-lite（继承工作区依赖），在 crate 根把外部名
 // 还原成 xorevia，业务代码里的 `use xorevia::prelude::*` 无需逐文件改写。
@@ -35,17 +34,16 @@ pub mod state;
 
 use std::time::Duration;
 
-use xorevia::prelude::*;
 use state::{AppState, set_service_name};
+use xorevia::prelude::*;
 
 /// 默认监听地址（独立版/内嵌版都用它；框架不读环境变量）。
 pub const LISTEN_ADDR: &str = "127.0.0.1:8080";
 
 /// 服务标识（共享层默认值，供没有自定义需求的发行版直接复用）。
 ///
-/// 三个发行版各自可以覆盖它：web 管理版对外叫 `xorevia-server`，独立版/内嵌版
-/// 用这个默认值。覆盖通过 [`build`] 的 `service_name` 参数完成，
-/// 因此 `Server:` 头与 `/api/info` 的 service 始终同源，不会一个改了一个没改。
+/// 两个发行版各自可以覆盖它：独立版/内嵌版默认用这个值，覆盖通过 [`build`] 的
+/// `service_name` 参数完成，因此 `Server:` 头与 `/api/info` 的 service 始终同源。
 pub const SERVICE_NAME: &str = "xorevia";
 
 /// 宿主安全头基线：Next 静态产物需要内联 bootstrap 脚本与 style 属性，因此保留
@@ -55,7 +53,7 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self'; s
 
 /// 静态引擎是否随装配一起挂上，以及挂在哪个根目录。
 ///
-/// 三个发行版的取向不同：web 管理版要托管前端产物，独立版是纯 API 服务
+/// 两个发行版的取向不同：内嵌版默认托管前端产物，独立版是纯 API 服务
 /// （挂了静态引擎反而多一条兜底分支要维护）。做成构造参数而不是两个 crate，
 /// 是为了让"同一套装配"这件事在类型层面成立。
 #[derive(Clone, Debug)]
@@ -127,7 +125,10 @@ impl ProxyPathRewrite {
     pub fn apply(&self, req: &mut Request) {
         let path = req.uri().decoded_path().into_owned();
         let query = req.uri().query().unwrap_or_default().to_string();
-        let matched = req.extensions().get::<xorevia::location::Matched>().cloned();
+        let matched = req
+            .extensions()
+            .get::<xorevia::location::Matched>()
+            .cloned();
         let remainder = if self.strip_prefix {
             matched
                 .as_ref()
@@ -425,8 +426,8 @@ pub struct AssemblyConfig {
     pub cors_allowed_origins: Option<Vec<String>>,
     /// 是否挂运维面板 `/api/panel/**`（默认 false）。
     ///
-    /// 面板**没有装配期口令**：首次打开时页面要求设置管理员用户名/口令，之后
-    /// 用它们登录换取 `HttpOnly` 会话 Cookie（账号与会话在 `panel_db` 里）。
+    /// 面板**没有装配期登录口令**：首次打开时需用 `panel_setup_token` 换取创建管理员的
+    /// 资格，之后用管理员用户名/口令登录换取 `HttpOnly` 会话 Cookie。
     /// 回环对端那道闸照旧存在（`PanelGuard`），远程访问请走 SSH 隧道。
     /// **不要**用同机反向代理对公网开放：代理的直连对端也是回环。
     pub panel_enabled: Option<bool>,
@@ -437,6 +438,11 @@ pub struct AssemblyConfig {
     /// 忘记口令的唯一重置方式是停服务删掉它（回到首次初始化）——面板能读整个
     /// 文件系统，能删这个文件的人本来就已经拥有这台机器。
     pub panel_db: Option<std::path::PathBuf>,
+    /// 首次初始化管理员的一次性 Bearer 凭证；已有账号时不需要。
+    ///
+    /// 空库启动时若未配置，装配直接失败，避免同机任意用户抢先创建管理员。
+    /// 令牌不出现在 `Debug` 输出（[`SecretToken`]）。
+    pub panel_setup_token: SecretToken,
     /// 面板接受的非本地 Host 白名单（DNS rebinding 防护，2026-11-16）。
     ///
     /// `None`/空 = 只接受 `localhost`、`127.0.0.0/8`、`::1`。通过域名或同机反代
@@ -549,7 +555,7 @@ pub struct AssemblyConfig {
 /// - `state`：业务状态（全 Arc，每请求 Clone 廉价）。
 /// - `static_mode`：是否挂静态引擎；见 [`StaticMode`]。
 /// - `service_name`：本发行版对外宣告的服务名。**必须由调用方给**，而不是读共享层的
-///   [`SERVICE_NAME`] 常量 —— 三个发行版要叫不同的名字（`xorevia-server` / `xorevia`），
+///   [`SERVICE_NAME`] 常量 —— 两个发行版要叫不同的名字（`xorevia-server` / `xorevia`），
 ///   而 `Server:` 头、`/api/info` 的 `service`、`X-Powered-By`、线程名前缀都必须
 ///   跟着它走。放在参数里而不是事后 `configure`，是为了让 `/api/info` 在装配末尾
 ///   登记时拿到的已经是最终值（事后改会慢半步，自述就与 `Server:` 头不一致）。
@@ -586,6 +592,14 @@ pub fn build_with(
     {
         panic!("mcp_token 配置为空/纯空白：要么不设，要么给非空白令牌");
     }
+    if panel_enabled
+        && gov
+            .panel_setup_token
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+    {
+        panic!("panel_setup_token 配置为空/纯空白：要么不设，要么给非空白令牌");
+    }
     if mcp_enabled && gov.mcp_token.as_deref().is_none() {
         panic!("MCP 显式开启时必须配置非空白 [mcp].token（面板的账号体系不覆盖 MCP）");
     }
@@ -620,10 +634,15 @@ pub fn build_with(
             .unwrap_or_else(|| std::path::PathBuf::from(xorevia::panel::auth::DEFAULT_DB_FILE));
         let settings = xorevia::panel::auth::AuthSettings {
             db_path: db.clone(),
+            setup_token: gov.panel_setup_token.as_deref().map(str::to_owned),
             ..Default::default()
         };
         if let Err(e) = xorevia::panel::auth::install(settings) {
             panic!("面板账号库初始化失败({}): {e}", db.display());
+        }
+        let store = xorevia::panel::auth::store().expect("面板账号库刚安装");
+        if !store.initialized().expect("检查面板账号库") && !store.has_setup_token() {
+            panic!("面板为空库时必须配置 [panel].setup_token，禁止无凭证初始化管理员");
         }
     }
 
@@ -635,13 +654,16 @@ pub fn build_with(
             xorevia::middleware::secure_headers::SecureHeaders::builder()
                 // 宿主可按站点需要放宽嵌框（`security_frame`）与第三方脚本源
                 // （`security_csp`）；两者口径必须一致，否则 CSP 会覆盖前者的放行。
-                .frame(gov.security_frame.unwrap_or(
-                    xorevia::middleware::secure_headers::FrameOptions::SameOrigin,
-                ))
+                .frame(
+                    gov.security_frame
+                        .unwrap_or(xorevia::middleware::secure_headers::FrameOptions::SameOrigin),
+                )
                 // Next 静态产物保留内联 bootstrap 脚本/style，但不允许 unsafe-eval
                 // 或隐式外部脚本源；connect-src 明确收口到同源 API。
                 .content_security_policy(
-                    gov.security_csp.as_deref().unwrap_or(CONTENT_SECURITY_POLICY),
+                    gov.security_csp
+                        .as_deref()
+                        .unwrap_or(CONTENT_SECURITY_POLICY),
                 )
                 // HSTS 基线（2026-11-17，审计残余项）：只在 HTTPS 请求上下发
                 // （`SecureHeaders::handle` 用 `req.is_secure()` 把关），明文部署不受影响。
@@ -660,7 +682,7 @@ pub fn build_with(
             c.keepalive_idle = Duration::from_secs(65);
             c.shutdown_timeout = Duration::from_secs(10);
             // 服务名一处定义：同时决定 `Server:` 头与 /api/info 的 service 字段。
-            // 由调用方给定（三个发行版各不相同），共享层不再有自己的"默认服务名"。
+            // 由调用方给定（两个发行版各不相同），共享层不再有自己的"默认服务名"。
             c.set_service(service_name);
             // 只有站在可信反向代理（Nginx/ALB）之后才打开：
             // 打开后 client_ip 取 X-Forwarded-For **最右**段（代理追加的真实来源）
@@ -760,7 +782,9 @@ pub fn build_with(
     let app = match gov.cors_allowed_origins.as_deref() {
         Some(origins) if !origins.is_empty() => app.use_middleware(
             xorevia::middleware::cors::Cors::builder()
-                .origin(xorevia::middleware::cors::AllowOrigin::List(origins.to_vec()))
+                .origin(xorevia::middleware::cors::AllowOrigin::List(
+                    origins.to_vec(),
+                ))
                 .max_age(600)
                 .into_layer(),
         ),
@@ -769,10 +793,12 @@ pub fn build_with(
 
     // ---- 限流（分片令牌桶）----
     #[cfg(feature = "rate-limit")]
-    let app = app.use_middleware(xorevia::middleware::rate_limit::RateLimit::per_ip::<AppState>(
-        gov.rate_limit_burst.unwrap_or(120),
-        gov.rate_limit_refill.unwrap_or(40),
-    ));
+    let app = app.use_middleware(
+        xorevia::middleware::rate_limit::RateLimit::per_ip::<AppState>(
+            gov.rate_limit_burst.unwrap_or(120),
+            gov.rate_limit_refill.unwrap_or(40),
+        ),
+    );
 
     // ---- 可配置访问日志（feature access-log）----
     // 挂在治理层之后、路由之前：要能记录到"最终状态码与耗时"，
@@ -942,8 +968,8 @@ pub fn build_with(
         }
     }
     // 登记实际生效的服务名，供 /api/info 如实自述。
-    // 必须在 configure 之后读：发行版可能已经覆盖过 service_name（web 管理版叫
-    // `xorevia-server`），读到的必须是"最终值"，而不是共享层的默认值。
+    // 必须在 configure 之后读：发行版可能已经覆盖过 service_name，
+    // 读到的必须是"最终值"，而不是共享层的默认值。
     // 若不登记，/api/info 就只能报编译期常量 —— 那会和 `Server:` 头不一致。
     set_service_name(app.config().service_name.as_str());
 
@@ -995,6 +1021,16 @@ pub fn build_with(
             }
             if let Some(on) = gov.static_mp4 {
                 sd = sd.mp4(on);
+            }
+            // 静态资源热更新：`watch` feature 开启时监听磁盘根，文件变更精准失效缓存。
+            // 失败只告警、不阻断装配——watch 是增强，退化为手动 invalidate 仍正确。
+            #[cfg(feature = "watch")]
+            if let Err(e) = sd.watch() {
+                xorevia::telemetry::log(
+                    xorevia::Level::Warn,
+                    "static-watch",
+                    &format!("静态目录监听启动失败（退化为手动缓存失效）: {e}"),
+                );
             }
             // 有反代路由时，静态资源同样进 location 表（`/` 前缀兜底）：
             // 两条 fallback 只能有一条，否则后注册的会静默盖掉前一条。
@@ -1338,10 +1374,14 @@ mod security_tests {
         let gov = AssemblyConfig {
             panel_enabled: Some(true),
             panel_db: Some(db),
+            panel_setup_token: SecretToken::new(Some("panel-setup-token".into())),
             ..AssemblyConfig::default()
         };
         let srv = TestServer::start(&gov).await;
-        let json = [("Content-Type", "application/json")];
+        let json = [
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer panel-setup-token"),
+        ];
 
         // 没有会话：业务端点 401；认证端点可用（那是唯一的入口）
         assert_eq!(
@@ -1353,15 +1393,22 @@ mod security_tests {
             200
         );
 
-        // 首次初始化：建管理员并直接拿到会话
         let setup_body = r#"{"username":"admin","password":"s3cret-passphrase"}"#;
-        let setup = request(
-            srv.addr,
-            "POST",
-            "/api/panel/auth/setup",
-            &json,
-            setup_body,
+        // 首次初始化缺少一次性凭证必须 401，不能仅凭回环抢先建管理员。
+        assert_eq!(
+            request(
+                srv.addr,
+                "POST",
+                "/api/panel/auth/setup",
+                &[("Content-Type", "application/json")],
+                setup_body,
+            )
+            .status,
+            401
         );
+
+        // 首次初始化：建管理员并直接拿到会话
+        let setup = request(srv.addr, "POST", "/api/panel/auth/setup", &json, setup_body);
         assert_eq!(setup.status, 200, "首次初始化应成功");
         let cookie = setup
             .header("set-cookie")
@@ -1401,13 +1448,7 @@ mod security_tests {
             .status,
             401
         );
-        let login = request(
-            srv.addr,
-            "POST",
-            "/api/panel/auth/login",
-            &json,
-            setup_body,
-        );
+        let login = request(srv.addr, "POST", "/api/panel/auth/login", &json, setup_body);
         assert_eq!(login.status, 200);
         assert!(login.header("set-cookie").is_some());
 

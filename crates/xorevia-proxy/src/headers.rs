@@ -28,6 +28,12 @@ fn is_hop_by_hop(name: &str) -> bool {
     HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 
+/// `Connection` 点名的头同样按 ASCII 大小写不敏感比较。
+/// 头名在解析期已限定为 token；这里不再为每个头分配一份小写 `String`。
+fn is_nominated(name: &str, listed: &[String]) -> bool {
+    listed.iter().any(|token| name.eq_ignore_ascii_case(token))
+}
+
 /// 把 `Connection: a, b` 里的 token 摊平出来（这些也要按逐跳头处理）。
 fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
     let mut out = Vec::new();
@@ -47,8 +53,8 @@ fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
 fn drop_hops(headers: &mut HeaderMap) {
     let listed = connection_tokens(headers);
     headers.retain(|name, _| {
-        let n = name.as_str().to_ascii_lowercase();
-        !is_hop_by_hop(&n) && !listed.contains(&n)
+        let n = name.as_str();
+        !is_hop_by_hop(n) && !is_nominated(n, &listed)
     });
     for name in ["connection", "proxy-connection"] {
         headers.remove_all(name);
@@ -95,17 +101,23 @@ pub fn prepare_outbound(inbound: &HeaderMap, ctx: &ForwardContext) -> HeaderMap 
     match ctx.peer.map(|p| normalize_mapped(p.addr.ip()).to_string()) {
         Some(ip) => {
             if ctx.peer.is_some_and(|p| p.trust_proxy) {
-                // 可信：保留既有链，再追加对端地址
-                match out.get("x-forwarded-for") {
-                    Some(prev) if !prev.is_empty() => {
-                        let mut chain = String::from_utf8_lossy(prev).into_owned();
-                        chain.push_str(", ");
-                        chain.push_str(&ip);
-                        out.insert("x-forwarded-for", chain.as_str());
-                    }
-                    _ => {
-                        out.insert("x-forwarded-for", ip.as_str());
-                    }
+                // 可信：保留既有链，再追加对端地址。多行同名头必须全部 join——
+                // `get` 只取第一行而 `insert` 替换全部旧值，逐行追加的代理链
+                // （每跳一行）会从第二行起被截断，链路审计与 request.rs 的
+                // forwarded_client_ip（get_all 全行 join，C-81 口径）不一致。
+                let mut chain = out
+                    .get_all("x-forwarded-for")
+                    .into_iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if chain.is_empty() {
+                    out.insert("x-forwarded-for", ip.as_str());
+                } else {
+                    chain.push_str(", ");
+                    chain.push_str(&ip);
+                    out.insert("x-forwarded-for", chain.as_str());
                 }
             } else {
                 // 不可信：整条丢弃后只写实际对端地址
@@ -318,6 +330,27 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(out.get("x-forwarded-for").unwrap()),
             "10.0.0.1, 6.6.6.6, 192.0.2.5"
+        );
+    }
+
+    #[test]
+    fn multi_line_trusted_chain_keeps_every_line() {
+        // 每跳代理各写一行 XFF（而非行内追加）：`get` 只取第一行、`insert`
+        // 替换全部旧值的历史实现会把第二行起整行丢掉——链路从
+        // "10.0.0.1, 6.6.6.6, 192.0.2.5" 退化成 "10.0.0.1, 192.0.2.5"。
+        let mut inbound = HeaderMap::new();
+        inbound.append("x-forwarded-for", "10.0.0.1");
+        inbound.append("x-forwarded-for", "6.6.6.6");
+        let p = peer("192.0.2.5", true);
+        let out = prepare_outbound(&inbound, &ctx(Some(&p), false, false, None));
+        assert_eq!(
+            String::from_utf8_lossy(out.get("x-forwarded-for").unwrap()),
+            "10.0.0.1, 6.6.6.6, 192.0.2.5"
+        );
+        assert_eq!(
+            out.get_all("x-forwarded-for").len(),
+            1,
+            "join 后只应剩一行（insert 替换全部旧值）"
         );
     }
 

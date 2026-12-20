@@ -735,7 +735,7 @@ pub fn classify(path: &str, overrides: &[(String, String)]) -> AssetKind {
     }
     match lookup(ext) {
         Some(e) if e.text => AssetKind {
-            content_type: format!("{}; charset=utf-8", e.mime),
+            content_type: append_charset(e.mime),
             compressible: e.compressible,
         },
         Some(e) => AssetKind {
@@ -751,21 +751,45 @@ pub fn classify(path: &str, overrides: &[(String, String)]) -> AssetKind {
 
 /// 拼接 `Content-Type`：文本类附加 charset。
 pub fn wants_charset(mime: &str) -> bool {
-    let m = mime.to_ascii_lowercase();
-    m.starts_with("text/")
-        || m.contains("json")
-        || m.contains("xml")
-        || m.contains("javascript")
-        || m.contains("ecmascript")
-        || m.contains("yaml")
-        || m.contains("csv")
-        || m.starts_with("application/xhtml")
+    // 覆盖表在每次建静态条目时调用；只做 ASCII 大小写不敏感扫描，
+    // 不再为了几个前后缀/子串条件分配并小写化整个 MIME。
+    starts_with_ignore_ascii_case(mime, "text/")
+        || contains_ignore_ascii_case(mime, "json")
+        || contains_ignore_ascii_case(mime, "xml")
+        || contains_ignore_ascii_case(mime, "javascript")
+        || contains_ignore_ascii_case(mime, "ecmascript")
+        || contains_ignore_ascii_case(mime, "yaml")
+        || contains_ignore_ascii_case(mime, "csv")
+        || starts_with_ignore_ascii_case(mime, "application/xhtml")
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// 按最终长度一次分配，避免 `format!` 的通用参数处理。
+fn append_charset(mime: &str) -> String {
+    const SUFFIX: &str = "; charset=utf-8";
+    let mut out = String::with_capacity(mime.len() + SUFFIX.len());
+    out.push_str(mime);
+    out.push_str(SUFFIX);
+    out
 }
 
 /// 由 MIME 生成已带 charset 的值（覆盖表用）。
 fn with_charset(mime: &str) -> String {
     if wants_charset(mime) {
-        format!("{mime}; charset=utf-8")
+        append_charset(mime)
     } else {
         mime.to_string()
     }
@@ -897,6 +921,51 @@ mod tests {
             content_type_for("dir/a.css", &[]),
             "text/css; charset=utf-8"
         );
+    }
+
+    #[test]
+    fn charset_detection_matches_legacy_ascii_lowercase() {
+        fn legacy(mime: &str) -> bool {
+            let m = mime.to_ascii_lowercase();
+            m.starts_with("text/")
+                || m.contains("json")
+                || m.contains("xml")
+                || m.contains("javascript")
+                || m.contains("ecmascript")
+                || m.contains("yaml")
+                || m.contains("csv")
+                || m.starts_with("application/xhtml")
+        }
+
+        let inputs = [
+            "text/plain",
+            "TEXT/HTML",
+            "application/json",
+            "application/ld+json",
+            "application/xml",
+            "text/javascript",
+            "application/ecmascript",
+            "application/yaml",
+            "text/csv",
+            "application/xhtml+xml",
+            "application/octet-stream",
+            "image/svg+xml",
+            "application/manifest+json",
+            "application/vnd.api+json; charset=utf-8",
+            "text/中文",
+        ];
+        for mime in inputs {
+            assert_eq!(wants_charset(mime), legacy(mime), "{mime}");
+        }
+        // 表内全部 MIME 也必须与旧实现逐项一致。
+        for entry in TABLE {
+            assert_eq!(
+                wants_charset(entry.mime),
+                legacy(entry.mime),
+                "{}",
+                entry.ext
+            );
+        }
     }
 
     #[test]

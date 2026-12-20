@@ -1530,9 +1530,32 @@ impl ProxySection {
             .unwrap_or(self.cache.is_some());
         #[cfg(not(feature = "proxy-cache"))]
         {
-            if enabled {
+            // 诚实性纪律（B-19）：只要写了任何 proxy_cache* 配置就必须在
+            // 启动期报错。旧实现只在 `enabled` 为真时报错，于是
+            // `--features proxy` 下配了 cache_key / cache_valid / slice 等
+            // 一片指令仍"启动成功但零缓存"——典型的假开关。
+            let has_any_cache_config = enabled
+                || self.cache_key.is_some()
+                || !self.cache_valid.is_empty()
+                || !self.cache_bypass.is_empty()
+                || !self.no_cache.is_empty()
+                || self.cache_methods.is_some()
+                || self.cache_min_uses.is_some()
+                || self.cache_lock.is_some()
+                || self.cache_revalidate.is_some()
+                || route.cache_key.is_some()
+                || !route.cache_valid.is_empty()
+                || !route.cache_bypass.is_empty()
+                || !route.no_cache.is_empty()
+                || route.cache_methods.is_some()
+                || route.cache_min_uses.is_some()
+                || route.cache_lock.is_some()
+                || route.cache_revalidate.is_some()
+                || route.cache_purge.is_some()
+                || route.slice.is_some();
+            if has_any_cache_config {
                 return Err(format!(
-                    "route {} 启用了 proxy_cache，但当前二进制未编译 'proxy-cache' feature",
+                    "route {} 配置了 proxy_cache*，但当前二进制未编译 'proxy-cache' feature",
                     route.location
                 ));
             }

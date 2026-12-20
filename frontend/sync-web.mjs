@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-//! `out/` → `src/frontend/web/` 同步：先清旧产物再复制，杜绝手写 demo 与多套 buildId 残留（C-34）。
+//! `out/` → `frontend/web/` 同步：先清旧产物再复制，杜绝手写 demo 与多套 buildId 残留（C-34）。
 //!
 //! 为什么必须"先删再复制"：Next.js 每次 `next build` 都换 buildId 与 chunk 哈希，
 //! 覆盖式复制会把上一轮的 `_next/static/<oldBuildId>/`、`assets/`、`ws.html`
@@ -7,8 +7,8 @@
 //! 曾经因此出现两套 buildId 并存，而 e2e 还在断言一个早就不存在的 demo 文件。
 //!
 //! 用法（任意工作目录均可）：
-//!   node src/frontend/sync-web.mjs
-//! 前提：先在 src/frontend/web-src/xorevia-web 执行 `npm run build` 生成 out/。
+//!   node frontend/sync-web.mjs
+//! 前提：先在 frontend/web-src/xorevia-web 执行 `npm run build` 生成 out/。
 //! 零第三方依赖，只用 Node 内置模块（Node 18+）。
 
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
@@ -21,7 +21,7 @@ const destDir = join(frontendDir, "web");
 
 if (!existsSync(outDir)) {
   console.error(
-    `[sync-web] 找不到 ${outDir}；请先在 src/frontend/web-src/xorevia-web 执行 npm run build`,
+    `[sync-web] 找不到 ${outDir}；请先在 frontend/web-src/xorevia-web 执行 npm run build`,
   );
   process.exit(1);
 }

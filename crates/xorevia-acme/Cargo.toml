@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-acme"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
 ring = { workspace = true }
+getrandom = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [features]
 default = []

@@ -657,6 +657,9 @@ pub struct ServeDir {
     targets: Arc<Lru<Target>>,
     /// canonical 磁盘路径（+ NUL 编码后缀）→ 已验证表示
     reps: Arc<Lru<Rep>>,
+    /// `watch` feature：持有文件监听器（必须保活，drop 即停止监听）。
+    #[cfg(feature = "watch")]
+    watchers: Arc<std::sync::Mutex<Vec<notify::RecommendedWatcher>>>,
 }
 
 /// 按**路径段**判断 `path` 是否落在 `prefix` 之下。
@@ -695,6 +698,8 @@ impl ServeDir {
             cfg: Arc::new(cfg),
             targets: Arc::new(Lru::new(target_budget)),
             reps: Arc::new(Lru::new(bytes - target_budget)),
+            #[cfg(feature = "watch")]
+            watchers: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -1110,6 +1115,55 @@ impl ServeDir {
     pub fn invalidate_all(&self) {
         self.reps.clear();
         self.targets.clear();
+    }
+
+    /// 监听已挂载的磁盘目录，文件变更时精准失效相关缓存条目（需 `watch` feature）。
+    ///
+    /// 幂等：重复调用不会重复注册监听器。嵌入根（`embedded_dir`）不碰磁盘，跳过。
+    /// 监听器必须随 `ServeDir` 存活——它存在 `self.watchers` 里，drop 即停。
+    /// 失败只返回错误，调用方可选择忽略（退化为手动 `invalidate`）。
+    #[cfg(feature = "watch")]
+    pub fn watch(&self) -> std::io::Result<()> {
+        use notify::Watcher;
+        let mut installed = self
+            .watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !installed.is_empty() {
+            return Ok(());
+        }
+        // 先收集到局部集合：任一 root 失败时不能留下“已部分成功”的共享状态，
+        // 否则下次重试会被 `!installed.is_empty()` 短路，失败 root 永远漏监听。
+        let mut watchers = Vec::new();
+        for root in self.roots.iter() {
+            if root.embedded.is_some() {
+                continue;
+            }
+            let reps = Arc::clone(&self.reps);
+            let targets = Arc::clone(&self.targets);
+            let mut w = notify::recommended_watcher(
+                move |res: notify::Result<notify::Event>| {
+                    let Ok(event) = res else { return };
+                    for p in &event.paths {
+                        let needle = p.to_string_lossy().to_string();
+                        if needle.is_empty() {
+                            continue;
+                        }
+                        reps.retain(|k, _| !k.contains(&needle));
+                        targets.retain(|k, t| {
+                            !k.contains(&needle)
+                                && !t.disk.to_string_lossy().contains(&needle)
+                        });
+                    }
+                },
+            )
+            .map_err(std::io::Error::other)?;
+            w.watch(&root.abs_dir, notify::RecursiveMode::Recursive)
+                .map_err(std::io::Error::other)?;
+            watchers.push(w);
+        }
+        *installed = watchers;
+        Ok(())
     }
 
     // ---------------------------------------------------------------------
@@ -1964,8 +2018,14 @@ impl ServeDir {
                     Some(ident)
                         if ident.body.is_some()
                             && ident.fp == target.fp
-                            && (r.end + 1) as usize
-                                <= ident.body.as_ref().map(|b| b.len()).unwrap_or(0) =>
+                            // 全程 u64 比较再转换：`(r.end + 1) as usize` 先行
+                            // 截断会在 32 位上把越界 end 截成小值骗过守卫，随后
+                            // `slice(start > end)` 直接 panic（单请求 DoS；
+                            // 64 位上 usize 即 u64，不可触发）。守卫成立时
+                            // r.start ≤ r.end < body.len() ≤ usize::MAX，
+                            // 两个 `as usize` 都不会截断。
+                            && r.end.saturating_add(1)
+                                <= ident.body.as_ref().map(|b| b.len() as u64).unwrap_or(0) =>
                     {
                         let b = ident.body.as_ref().expect("上面判过 is_some");
                         Body::Fixed(b.slice(r.start as usize..(r.end + 1) as usize))
@@ -3789,6 +3849,48 @@ mod tests {
         base.canonicalize().expect("规范化夹具路径")
     }
 
+    #[cfg(feature = "watch")]
+    #[test]
+    fn watch_retry_after_partial_failure_does_not_return_false_success() {
+        let first = temp_fixture("watch_partial_first");
+        let second = temp_fixture("watch_partial_second");
+        let serve = ServeDir::new().dir("/first", &first).dir("/second", &second);
+
+        // 模拟后一个 root 暂时不可监视：首个 watcher 已创建，第二个失败。
+        std::fs::remove_dir_all(&second).expect("暂时移除第二个 root");
+        assert!(serve.watch().is_err(), "缺失 root 的 watch 必须失败");
+        assert!(
+            serve
+                .watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "部分成功的 watcher 不得提交为完整注册状态"
+        );
+
+        std::fs::create_dir_all(&second).expect("恢复第二个 root");
+        serve.watch().expect("恢复后重试应注册全部 root");
+        assert_eq!(
+            serve
+                .watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2
+        );
+        serve.watch().expect("重复调用保持幂等");
+        assert_eq!(
+            serve
+                .watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2
+        );
+        std::fs::remove_dir_all(&first).expect("清理第一个夹具");
+        std::fs::remove_dir_all(&second).expect("清理第二个夹具");
+    }
+
     #[test]
     fn verified_open_accepts_regular_files_and_directories_inside_root() {
         let dir = temp_fixture("verified_open");
@@ -3988,6 +4090,38 @@ mod tests {
             body_of(&s.serve(&Request::get("/w.txt")).await),
             b"brand-new"
         );
+        std::fs::remove_dir_all(&dir).expect("清理夹具");
+    }
+
+    /// `watch` feature：文件变更自动失效缓存，无需手动 invalidate。
+    /// 与上面的 `revalidate_window_keeps_entry_until_invalidate` 对照——同样 60s 窗口，
+    /// 那个靠手动 invalidate 才看到新字节，这个靠 watcher 自动失效即可看到。
+    #[cfg(feature = "watch")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn watch_invalidates_cache_on_file_change() {
+        let dir = temp_fixture("watch_invalidate");
+        let file = dir.join("w.txt");
+        std::fs::write(&file, b"old").expect("写旧值");
+        let s = ServeDir::new()
+            .dir("/", &dir)
+            .spa_mode(SpaMode::NotFound)
+            .revalidate_after(Duration::from_secs(60));
+        s.watch().expect("启动文件监听");
+        // watch 幂等：重复调用不应重复注册导致报错
+        s.watch().expect("watch 必须幂等");
+        assert_eq!(body_of(&s.serve(&Request::get("/w.txt")).await), b"old");
+
+        std::fs::write(&file, b"brand-new").expect("写新值");
+        // 轮询等待 watcher 触发失效（文件系统事件异步到达，给足 3 秒）。
+        let mut seen = false;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if body_of(&s.serve(&Request::get("/w.txt")).await) == b"brand-new" {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "watch 必须在文件变更后自动失效缓存并让新字节可见");
         std::fs::remove_dir_all(&dir).expect("清理夹具");
     }
 

@@ -68,7 +68,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// 调用方保证：`socket` 已绑定到与 TLS 监听相同的端口，且 `cfg.http3 == true`。
 pub(crate) async fn listen<D: Dispatcher>(
     socket: UdpSocket,
-    cfg: Arc<ServerConfig>,
+    cfg_slot: Arc<crate::reload::ConfigSlot>,
     disp: Arc<D>,
     shutdown: Shutdown,
     tls: Arc<TlsAcceptor>,
@@ -87,6 +87,9 @@ pub(crate) async fn listen<D: Dispatcher>(
         if shutdown.is_draining() && routes.is_empty() {
             return;
         }
+        // 每条新 QUIC 连接读当前配置快照：reload 后新连接即见新参数，
+        // 在途 QUIC 连接继续用旧快照跑完。
+        let cfg = cfg_slot.current();
         tokio::select! {
             // 连接任务结束：清掉已关闭的发送端（未关闭的仍要保留）
             _ = done_rx.recv() => {
@@ -383,8 +386,11 @@ async fn conn_task<D: Dispatcher>(
                     let shutdown2 = shutdown.clone();
                     tokio::spawn(async move {
                         let _in_flight = shutdown2.request_guard();
-                        let _slot = permit; // 任务结束（含提前退出）自动归还闸门许可
                         let resp = disp.dispatch(request, state).await;
+                        // 许可代表"业务任务在途"，不是"响应已排队"：先归还再入队，
+                        // 否则连接任务的响应通道背压会把 128 个槽位全钉住，
+                        // 后续流被无谓地 RESET（第三轮审计 H-3）。channel 本身有界。
+                        drop(permit);
                         // 连接任务已结束（对端断开/排空）时发送失败，直接丢弃响应
                         let _ = tx.send((id, head_only, resp)).await;
                     });
@@ -496,13 +502,17 @@ async fn make_job(
     alt_svc: Option<&str>,
 ) -> Result<ResponseJob, H3Error> {
     let file_plan = match resp.body() {
-        Body::File(f) => Some((f.path.clone(), f.start, f.len, f.prefix.clone())),
+        Body::File(f) => Some(f.clone()),
         _ => None,
     };
     let mut opened = None;
-    if let Some((path, start, len, prefix)) = file_plan {
+    if let Some(file_body) = file_plan {
         let mut file_ok = None;
-        if let Ok(mut file) = tokio::fs::File::open(path.as_ref()).await {
+        // 与 H1/H2 共用已验证句柄入口，避免在写出前按路径重开而跟随替换后的链接。
+        if let Ok(mut file) = file_body.open_for_send().await {
+            let start = file_body.start;
+            let len = file_body.len;
+            let prefix = file_body.prefix.clone();
             let mut ok = true;
             if start > 0 {
                 use std::io::SeekFrom;

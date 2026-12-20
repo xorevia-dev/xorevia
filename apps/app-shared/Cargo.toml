@@ -1,14 +1,14 @@
 [package]
 name = "xorevia-app-shared"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "三个发行版（独立版 / 内嵌版 / web 管理版）共享的装配与路由：改一处，三个发行版同时生效"
+description = "两个发行版（独立版 / 内嵌版）共享的装配与路由：改一处，两个发行版同时生效"
 
-# 为什么要有这一层：三个发行版的差异只在"怎么起进程、谁持有 main"，
+# 为什么要有这一层：两个发行版的差异只在"怎么起进程、谁持有 main"，
 # 而业务路由、状态、中间件顺序、静态挂载规则必须只有一份。
 # 否则同一套 /api 语义在三个二进制里各自漂移，改一个接口要改三处——
 # 这正是历史上最贵的返工来源。
@@ -25,7 +25,7 @@ serde_json = { workspace = true }
 
 [features]
 # 默认启用框架全部能力；`cargo build --no-default-features` 即裁剪为最小内核。
-# 与 app 的那一份保持一致，三个发行版因此共享同一套 feature 口径。
+# 与两个发行版保持一致，三者因此共享同一套 feature 口径。
 default = [
     "static-engine",
     "cache-control",
@@ -44,6 +44,7 @@ default = [
 ]
 
 static-engine = ["xorevia-lite/static-engine"]
+watch = ["static-engine", "xorevia-lite/watch"]
 # 编译期把前端产物烘进二进制（仅内嵌版用；三份 feature 表逐字一致）
 embed-frontend = []
 cache-control = ["xorevia-lite/cache-control"]
@@ -65,7 +66,7 @@ http2 = ["xorevia-lite/http2"]
 # 打开后仍需 `[server] http3 = true` + `[tls]` 证书才会绑 UDP。
 http3 = ["xorevia-lite/http3"]
 multipart = ["xorevia-lite/multipart"]
-# ---- nginx 对齐模块（三个发行版与共享层的 feature 表必须逐字一致）----
+# ---- nginx 对齐模块（两个发行版与共享层的 feature 表必须逐字一致）----
 access = ["xorevia-lite/access"]
 access-path = ["xorevia-lite/access-path"]
 access-dynamic = ["xorevia-lite/access-dynamic"]
@@ -106,6 +107,8 @@ proxy-cache = ["xorevia-lite/proxy-cache"]
 geoip = ["xorevia-lite/geoip"]
 dav = ["xorevia-lite/dav"]
 referer = ["xorevia-lite/referer"]
+# 中文语言包（编译期数据 crate；默认英文）
+i18n-zh = ["xorevia-lite/i18n-zh"]
 # 运维面板（/api/panel/**）：组件包 xorevia-panel，2026-11-11 从本层迁出
 panel = ["xorevia-lite/panel"]
 # AI MCP 服务端：组件包 xorevia-mcp，2026-11-12 新增

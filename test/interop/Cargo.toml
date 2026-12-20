@@ -1,6 +1,6 @@
 [package]
 name = "interop-server"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository = "https://github.com/xorevia-dev/xorevia"
 edition = "2021"
 publish = false
@@ -16,8 +16,8 @@ unsafe_code = "forbid"
 workspace = true
 
 [dependencies]
-xorevia-rt = { path = "../../../xorevia-core/crates/xorevia-rt", features = ["h3", "h2"] }
-xorevia-tls = { path = "../../../xorevia-core/crates/xorevia-tls" }
-xorevia-core = { path = "../../../xorevia-core/crates/xorevia-core" }
+xorevia-rt = { path = "../../crates/xorevia-rt", features = ["h3", "h2"] }
+xorevia-tls = { path = "../../crates/xorevia-tls" }
+xorevia-core = { path = "../../crates/xorevia-core" }
 tokio = { version = "1", features = ["full"] }
 bytes = "1"

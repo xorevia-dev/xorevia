@@ -6,7 +6,7 @@ name: Release (atlas binaries)
 # 平台策略：
 # - Linux 交叉目标（i686 / arm / arm_hf / loong64 / riscv64）在原生 runner 上
 #   装对应 gcc 交叉 linker；aarch64 用 GitHub 原生 arm64 runner。
-#   不用 cross 容器——path 依赖 ../xorevia-core 在容器里挂载不到兄弟目录。
+#   主仓自含，无需 cross 容器或兄弟仓库挂载。
 # - FreeBSD / OpenBSD 无托管 runner，用 vmactions 虚拟机原生编译。
 # - android_arm64 用 NDK 交叉；windows_arm64 用 MSVC 自带的 ARM64 工具链。
 # - MIPS 族不在矩阵内：xorevia 的 TLS 依赖 ring，ring 不支持 MIPS——
@@ -18,7 +18,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -113,8 +113,15 @@ jobs:
       CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Validate release tag
+        shell: bash
+        run: |
+          case "$GITHUB_REF_NAME" in
+            v[0-9A-Za-z._-]*) ;;
+            *) echo "invalid release tag: $GITHUB_REF_NAME" >&2; exit 1 ;;
+          esac
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.extra_targets }}
       - name: Install cross linkers (linux)
@@ -122,7 +129,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
       - name: Set up Android NDK
         if: matrix.android
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         with:
           ndk-version: r27c
       - name: Point cargo & cc-rs at the NDK
@@ -145,7 +152,7 @@ jobs:
             echo "AR_aarch64-linux-android=$BINROOT/llvm-ar"
             echo "AR_aarch64_linux_android=$BINROOT/llvm-ar"
           } >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary
         run: cargo build --release -p xorevia-app-atlas ${{ matrix.extra_targets && format('--target {0}', matrix.extra_targets) || '' }}
       - name: Package (unix)
@@ -156,7 +163,7 @@ jobs:
           cp "${{ matrix.binpath }}/${{ matrix.bin }}" pkg/
           cp README.md LICENSE pkg/
           cp apps/app-atlas/config.example.toml pkg/ 2>/dev/null || true
-          zip -r "xorevia-${{ github.ref_name }}-${{ matrix.target }}.zip" pkg
+          zip -r "xorevia-${GITHUB_REF_NAME}-${{ matrix.target }}.zip" pkg
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -167,8 +174,8 @@ jobs:
           if (Test-Path apps/app-atlas/config.example.toml) {
             Copy-Item apps/app-atlas/config.example.toml pkg/
           }
-          Compress-Archive -Path pkg/* -DestinationPath "xorevia-${{ github.ref_name }}-${{ matrix.target }}.zip"
-      - uses: actions/upload-artifact@v4
+          Compress-Archive -Path pkg/* -DestinationPath "xorevia-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.target }}
           path: xorevia-*.zip
@@ -176,8 +183,8 @@ jobs:
   freebsd:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: vmactions/freebsd-vm@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1
         with:
           usesh: true
           sync: rsync
@@ -192,8 +199,8 @@ jobs:
           cp target/release/xorevia pkg/
           cp README.md LICENSE pkg/
           cp apps/app-atlas/config.example.toml pkg/ 2>/dev/null || true
-          zip -r "xorevia-${{ github.ref_name }}-freebsd_amd64.zip" pkg
-      - uses: actions/upload-artifact@v4
+          zip -r "xorevia-${GITHUB_REF_NAME}-freebsd_amd64.zip" pkg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-freebsd_amd64
           path: xorevia-*.zip
@@ -202,8 +209,8 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: vmactions/openbsd-vm@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1
         with:
           usesh: true
           sync: rsync
@@ -218,8 +225,8 @@ jobs:
           cp target/release/xorevia pkg/
           cp README.md LICENSE pkg/
           cp apps/app-atlas/config.example.toml pkg/ 2>/dev/null || true
-          zip -r "xorevia-${{ github.ref_name }}-openbsd_amd64.zip" pkg
-      - uses: actions/upload-artifact@v4
+          zip -r "xorevia-${GITHUB_REF_NAME}-openbsd_amd64.zip" pkg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-openbsd_amd64
           path: xorevia-*.zip
@@ -227,8 +234,10 @@ jobs:
   publish-release:
     needs: [build, freebsd, openbsd]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
           path: dist
@@ -237,7 +246,7 @@ jobs:
         run: |
           cd dist
           sha256sum *.zip > xorevia-checksums-sha256.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/*.zip

@@ -137,7 +137,7 @@ impl PanelGuard {
     /// 校验主体：回环未过 → 403；会话缺失/失效 → 401（认证端点除外）。
     async fn check<S: Clone + Send + Sync + 'static>(
         &self,
-        req: Request,
+        mut req: Request,
         next: Next<'_, S>,
     ) -> Response {
         let decoded = req.uri().decoded_path();
@@ -159,7 +159,27 @@ impl PanelGuard {
                 ),
             );
             return AppError::Forbidden(
-                "运维面板只允许本机回环地址访问;远程请用 SSH 隧道,不要经反向代理对公网开放"
+                "运维面板只允许本机回环地址访问;远程请用 SSH 隧道,不要经反向代理对公网开放".into(),
+            )
+            .into_response();
+        }
+        // 闸 1.5:权威对端来自 PROXY protocol 头 → 一律拒绝。独立版在配置层
+        // 禁止 [panel] 与 proxy_protocol 同开,但内嵌宿主没有那层校验;即便
+        // 连接层已拒绝"自称回环"的 PROXY 头,这里仍按运行时事实 fail-closed,
+        // 避免反代把运维端点间接暴露出去。
+        if req
+            .extensions()
+            .get::<xorevia_core::context::ProxyProtocolPeer>()
+            .is_some_and(|m| m.0)
+        {
+            let id = request_id(&req);
+            log(
+                Level::Info,
+                "panel-guard",
+                &format!("拒绝 PROXY 头改写的对端 {}(rid={})", req.path(), id),
+            );
+            return AppError::Forbidden(
+                "运维面板不接受经 PROXY protocol 改写的对端;请关闭 proxy_protocol 或走 SSH 隧道"
                     .into(),
             )
             .into_response();
@@ -186,7 +206,11 @@ impl PanelGuard {
         // 与 MCP 的 origin_is_local 同口径:非本地来源与 `null` 一律 403;
         // 显式配置的 allowed_hosts 同时作为 Origin 白名单(允许受控跨域前端)。
         if let Some(origin) = req.headers().get_str("origin").map(|v| v.into_owned())
-            && !origin_allowed(&origin, &self.allowed_hosts)
+            && !origin_allowed(
+                &origin,
+                req.headers().get_str(KnownHeader::Host.as_str()).as_deref(),
+                &self.allowed_hosts,
+            )
         {
             let id = request_id(&req);
             log(
@@ -194,19 +218,25 @@ impl PanelGuard {
                 "panel-guard",
                 &format!("拒绝跨站 Origin {}(rid={})", req.path(), id),
             );
-            return AppError::Forbidden("运维面板拒绝跨站 Origin（CSRF / DNS rebinding 防护）".into())
-                .into_response();
+            return AppError::Forbidden(
+                "运维面板拒绝跨站 Origin（CSRF / DNS rebinding 防护）".into(),
+            )
+            .into_response();
         }
         // 闸 4:登录会话。认证端点自身免检——它们是"还没有会话"时唯一能用的入口,
         // 由 `auth` 处理器自己判断该回什么(未初始化 / 口令错 / 限速)。
-        if !is_under(decoded.as_ref(), &self.auth_prefix) && auth::session_user(&req).is_none() {
-            let id = request_id(&req);
-            log(
-                Level::Info,
-                "panel-guard",
-                &format!("未登录 {}(rid={})", req.path(), id),
-            );
-            return AppError::Unauthorized("运维面板需要先登录".into()).into_response();
+        if !is_under(decoded.as_ref(), &self.auth_prefix) {
+            let Some(user) = auth::session_user(&req) else {
+                let id = request_id(&req);
+                log(
+                    Level::Info,
+                    "panel-guard",
+                    &format!("未登录 {}(rid={})", req.path(), id),
+                );
+                return AppError::Unauthorized("运维面板需要先登录".into()).into_response();
+            };
+            // 同一条请求的审计与 Handler 直接复用这次验证结果，不再查库。
+            auth::remember_session_user(&mut req, user);
         }
         next.run(req).await
     }
@@ -252,18 +282,28 @@ fn host_in_allowlist(host: &str, extra: &[Arc<str>]) -> bool {
 /// Origin 是否指向本机(或显式白名单)。浏览器跨站 fetch 的 Origin 形如
 /// `http://evil.com` / `null`;本机页面打回环端口则是 `http://localhost:PORT`。
 /// 解析不了 / 非 http(s) scheme / `null` 一律 fail-closed。
-fn origin_allowed(origin: &str, extra: &[Arc<str>]) -> bool {
+fn origin_allowed(origin: &str, host_header: Option<&str>, extra: &[Arc<str>]) -> bool {
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false; // 含 `null`
     };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    let hostport = authority.split('/').next().unwrap_or("");
-    let Some(parsed) = xorevia_core::util::addr::split_authority(hostport) else {
+    let Some(host_header) = host_header else {
         return false;
     };
-    host_in_allowlist(parsed.host, extra)
+    let hostport = authority.split('/').next().unwrap_or("");
+    let Some(origin_authority) = xorevia_core::util::addr::split_authority(hostport) else {
+        return false;
+    };
+    let Some(host_authority) = xorevia_core::util::addr::split_authority(host_header.trim()) else {
+        return false;
+    };
+    origin_authority
+        .host
+        .eq_ignore_ascii_case(host_authority.host)
+        && origin_authority.port == host_authority.port
+        && host_in_allowlist(origin_authority.host, extra)
 }
 
 impl<S: Clone + Send + Sync + 'static> Middleware<S> for PanelGuard {
@@ -283,8 +323,8 @@ mod tests {
     use xorevia_core::http::{Body, HeaderMap, Method, StatusCode};
     use xorevia_middleware::Endpoint;
 
-    use crate::auth::testing as auth_testing;
     use crate::auth::COOKIE_NAME;
+    use crate::auth::testing as auth_testing;
 
     /// 测试用终点:闸门放行后固定返回 200 文本。
     ///
@@ -344,9 +384,12 @@ mod tests {
         let guard = PanelGuard::with_policy("/ops/panel", Vec::new());
         // 自定义挂载点：公网对端必须被闸住
         assert_eq!(
-            run_with(guard, req_from("/ops/panel/files/read", Some("203.0.113.8:5000")))
-                .await
-                .status(),
+            run_with(
+                guard,
+                req_from("/ops/panel/files/read", Some("203.0.113.8:5000"))
+            )
+            .await
+            .status(),
             StatusCode::FORBIDDEN,
             "自定义前缀下的面板路径必须受闸"
         );
@@ -354,11 +397,29 @@ mod tests {
         // 守卫放行到下游，由路由决定 404——而不是误闸别的路径
         let guard = PanelGuard::with_policy("/ops/panel", Vec::new());
         assert_eq!(
-            run_with(guard, req_from("/api/panel/files/read", Some("203.0.113.8:5000")))
-                .await
-                .status(),
+            run_with(
+                guard,
+                req_from("/api/panel/files/read", Some("203.0.113.8:5000"))
+            )
+            .await
+            .status(),
             StatusCode::OK,
             "前缀之外的路径由路由处理，闸门不越权"
+        );
+    }
+
+    #[tokio::test]
+    async fn panel_rejects_a_proxy_protocol_rewritten_peer() {
+        // 内嵌宿主没有 atlas 配置层的 [panel]/proxy_protocol 互斥校验：
+        // 连接层即使拒绝了"自称回环"的 PROXY 头，只要对端来自 PROXY 头，
+        // 运维端点就必须按运行时事实拒绝。
+        let mut req = req_logged_in("/api/panel/files/read", Some("127.0.0.1:5000"));
+        req.extensions_mut()
+            .insert(xorevia_core::context::ProxyProtocolPeer(true));
+        assert_eq!(
+            run_with(PanelGuard::new(), req).await.status(),
+            StatusCode::FORBIDDEN,
+            "PROXY 头改写的对端不得访问面板"
         );
     }
 
@@ -372,7 +433,9 @@ mod tests {
     async fn panel_allows_ipv6_and_mapped_loopback() {
         for peer in ["[::1]:5000", "[::ffff:127.0.0.1]:5000"] {
             assert_eq!(
-                run_panel_logged_in("/api/panel/x", Some(peer)).await.status(),
+                run_panel_logged_in("/api/panel/x", Some(peer))
+                    .await
+                    .status(),
                 StatusCode::OK,
                 "回环对端 {peer} 应放行"
             );
@@ -404,7 +467,12 @@ mod tests {
         );
 
         // 本地 Host 的常见形态都要放行(带端口 / v6 / 裸 localhost)
-        for host in ["127.0.0.1:8080", "localhost:8080", "[::1]:8080", "localhost"] {
+        for host in [
+            "127.0.0.1:8080",
+            "localhost:8080",
+            "[::1]:8080",
+            "localhost",
+        ] {
             let mut req = req_logged_in("/api/panel/x", Some("127.0.0.1:5000"));
             req.headers_mut().insert(KnownHeader::Host.as_str(), host);
             assert_eq!(
@@ -446,16 +514,15 @@ mod tests {
             );
         }
 
-        // 本地来源(带端口 / v6 / https)保持放行
-        for ok in [
-            "http://localhost:8080",
-            "http://127.0.0.1:8080",
-            "http://[::1]:3000",
-            "https://localhost",
+        // 本地来源必须与 Host 的 scheme 无关、host/port 完全一致。
+        for (ok, host) in [
+            ("http://localhost:8080", "localhost:8080"),
+            ("http://127.0.0.1:8080", "127.0.0.1:8080"),
+            ("http://[::1]:3000", "[::1]:3000"),
+            ("https://localhost", "localhost"),
         ] {
             let mut req = req_logged_in("/api/panel/x", Some("127.0.0.1:5000"));
-            req.headers_mut()
-                .insert(KnownHeader::Host.as_str(), "localhost:8080");
+            req.headers_mut().insert(KnownHeader::Host.as_str(), host);
             req.headers_mut().insert("origin", ok);
             assert_eq!(
                 run_with(PanelGuard::new(), req).await.status(),
@@ -463,6 +530,16 @@ mod tests {
                 "本地 Origin {ok} 应放行"
             );
         }
+
+        // 同主机不同端口也是跨源：Strict Cookie 不按端口隔离，必须显式拒绝。
+        let mut req = req_logged_in("/api/panel/files/write", Some("127.0.0.1:5000"));
+        req.headers_mut()
+            .insert(KnownHeader::Host.as_str(), "localhost:8080");
+        req.headers_mut().insert("origin", "http://localhost:3000");
+        assert_eq!(
+            run_with(PanelGuard::new(), req).await.status(),
+            StatusCode::FORBIDDEN
+        );
 
         // 不带 Origin 的非浏览器客户端(SSH 隧道/curl)保持兼容
         assert_eq!(
@@ -558,12 +635,16 @@ mod tests {
     #[tokio::test]
     async fn panel_guard_does_not_touch_other_paths() {
         assert_eq!(
-            run_panel("/api/users", Some("203.0.113.7:5000")).await.status(),
+            run_panel("/api/users", Some("203.0.113.7:5000"))
+                .await
+                .status(),
             StatusCode::OK
         );
         // 前缀相近但不是面板:闸门不能误伤(是否 404 由路由层决定,e2e 覆盖)
         assert_eq!(
-            run_panel("/api/panelx", Some("203.0.113.7:5000")).await.status(),
+            run_panel("/api/panelx", Some("203.0.113.7:5000"))
+                .await
+                .status(),
             StatusCode::OK
         );
     }
@@ -609,6 +690,31 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
+    }
+
+    struct CachedUserEndpoint;
+
+    impl Endpoint<()> for CachedUserEndpoint {
+        fn call<'a>(&'a self, req: Request, _state: &'a ()) -> BoxFuture<'a, Response> {
+            assert!(
+                req.extensions()
+                    .get::<auth::VerifiedPanelUser>()
+                    .is_some(),
+                "守卫必须把已验证用户传给下游，审计才能复用同一次查询"
+            );
+            Box::pin(async move { Response::text("ok") })
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_session_is_memoized_for_downstream_audit() {
+        let guard = PanelGuard::new();
+        let layers: Vec<StdArc<dyn Middleware<()>>> = vec![guard];
+        let req = req_logged_in("/api/panel/files/write", Some("127.0.0.1:5000"));
+        let resp = Next::new(&layers, &(), &CachedUserEndpoint)
+            .run(req)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

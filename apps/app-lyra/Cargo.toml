@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-app-lyra"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 publish = false
 edition.workspace = true
@@ -17,10 +17,10 @@ path = "src/lib.rs"
 
 [dependencies]
 # crates.io 发布要求 path 依赖必须带 version：发布时会替换成注册表版本
-xorevia-app-shared = { path = "../app-shared", version = "0.0.1-alpha.2", default-features = false }
+xorevia-app-shared = { path = "../app-shared", version = "0.0.1-alpha.3", default-features = false }
 # 内嵌版直接依赖框架门面：它要把 `App` 的类型写进公开签名，
 # 而门面才是 `App` 的定义处（共享层只负责装配，不重新导出框架类型）。
-xorevia = { package = "xorevia-lite", path = "../../crates/xorevia-lite", version = "0.0.1-alpha.2", default-features = false }
+xorevia = { package = "xorevia-lite", path = "../../crates/xorevia-lite", version = "0.0.1-alpha.3", default-features = false }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -44,6 +44,7 @@ default = [
 ]
 
 static-engine = ["xorevia-app-shared/static-engine"]
+watch = ["static-engine", "xorevia-app-shared/watch"]
 # 编译期把前端产物烘进二进制（仅内嵌版用；三份 feature 表逐字一致）
 embed-frontend = []
 cache-control = ["xorevia-app-shared/cache-control"]
@@ -63,7 +64,7 @@ tls = ["xorevia-app-shared/tls"]
 http2 = ["xorevia-app-shared/http2"]
 http3 = ["xorevia-app-shared/http3"]
 multipart = ["xorevia-app-shared/multipart"]
-# ---- nginx 对齐模块（三个发行版与共享层的 feature 表必须逐字一致）----
+# ---- nginx 对齐模块（两个发行版与共享层的 feature 表必须逐字一致）----
 access = ["xorevia-app-shared/access"]
 access-path = ["xorevia-app-shared/access-path"]
 access-dynamic = ["xorevia-app-shared/access-dynamic"]
@@ -102,6 +103,8 @@ proxy-cache = ["xorevia-app-shared/proxy-cache"]
 geoip = ["xorevia-app-shared/geoip"]
 dav = ["xorevia-app-shared/dav"]
 referer = ["xorevia-app-shared/referer"]
+# 中文语言包（编译期数据 crate；默认英文，宿主可用 `xorevia::locale::install` 切换）
+i18n-zh = ["xorevia-app-shared/i18n-zh"]
 # 运维面板（/api/panel/**）：组件包 xorevia-panel，随 default 开启
 panel = ["xorevia-app-shared/panel"]
 # AI MCP 服务端：组件包 xorevia-mcp，随 default 开启

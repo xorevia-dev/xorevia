@@ -44,9 +44,9 @@ export default function Page() {
   const [username, setUsername] = useState<string>("")
 
   /** 问一次服务端"该显示哪个界面"。401/网络错都落到登录页（提交时才报真实原因）。 */
-  const probe = useCallback(async () => {
-    try {
-      const s = await panel.authStatus()
+  const probe = useCallback((isActive: () => boolean = () => true) => {
+    return panel.authStatus().then((s) => {
+      if (!isActive()) return
       if (!s.initialized) {
         setPhase("setup")
       } else if (!s.authenticated) {
@@ -55,22 +55,30 @@ export default function Page() {
         setUsername(s.username ?? "")
         setPhase("ready")
       }
-    } catch {
-      setPhase("login")
-    }
+    }).catch(() => {
+      if (isActive()) setPhase("login")
+    })
   }, [])
 
   useEffect(() => {
-    void probe()
+    let alive = true
+    void probe(() => alive)
+    return () => {
+      alive = false
+    }
   }, [probe])
 
   // 会话在别处失效（过期/被注销）：回登录页重新要口令，而不是继续打 401。
   useEffect(() => {
+    let alive = true
     const onAuth = () => {
-      void probe()
+      void probe(() => alive)
     }
     window.addEventListener(AUTH_REQUIRED_EVENT, onAuth)
-    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuth)
+    return () => {
+      alive = false
+      window.removeEventListener(AUTH_REQUIRED_EVENT, onAuth)
+    }
   }, [probe])
 
   // 顶栏显示主机名：让用户确认"我连的是哪台机器"。
@@ -147,6 +155,7 @@ function AuthScreen({
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [confirm, setConfirm] = useState("")
+  const [setupToken, setSetupToken] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const setup = mode === "setup"
@@ -163,10 +172,16 @@ function AuthScreen({
       setError("两次输入的口令不一致")
       return
     }
+    if (setup && setupToken.trim() === "") {
+      setError("请填写服务端 [panel].setup_token")
+      return
+    }
     setBusy(true)
     setError(null)
     try {
-      const r = setup ? await panel.setup(name, password) : await panel.login(name, password)
+      const r = setup
+        ? await panel.setup(name, password, setupToken.trim())
+        : await panel.login(name, password)
       onAuthenticated(r.username)
     } catch (err) {
       setError(describe(err))
@@ -190,12 +205,25 @@ function AuthScreen({
           </div>
           <p className="text-sm text-muted-foreground">
             {setup
-              ? "首次使用：设置管理员用户名与口令。账号保存在本机的面板数据库里。"
+              ? "首次使用：填写服务端初始化凭证，并设置管理员用户名与口令。"
               : "请输入管理员用户名与口令。"}
           </p>
         </div>
 
         <div className="space-y-3">
+          {setup && (
+            <label className="block space-y-1">
+              <span className="text-xs text-muted-foreground">初始化凭证</span>
+              <input
+                type="password"
+                autoComplete="off"
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                placeholder="服务端 [panel].setup_token"
+                className="h-9 w-full rounded-md border border-border bg-transparent px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            </label>
+          )}
           <label className="block space-y-1">
             <span className="text-xs text-muted-foreground">用户名</span>
             <input

@@ -8,7 +8,13 @@
  * - 历史组件的纯展示文案无需逐个改写：挂载后对文本节点套用同一份语言包。
  *   静态导出的面板没有服务端 i18n 路由，这是零构建配置的折中。
  */
-import { createContext, useContext, useEffect, useMemo, useState } from "react"
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react"
 import { availableLanguages, DEFAULT_LOCALE, translate } from "@/lib/i18n"
 
 type LocaleContextValue = {
@@ -20,6 +26,38 @@ type LocaleContextValue = {
 
 const LocaleContext = createContext<LocaleContextValue | null>(null)
 const STORAGE_KEY = "xorevia-locale"
+
+/** localStorage 是 React 之外的状态源；用缓存快照避免 SSR/水合读取差异。 */
+let localeSnapshot = DEFAULT_LOCALE
+let localeLoaded = false
+const localeListeners = new Set<() => void>()
+
+function normalizeLocale(saved: string | null): string {
+  return saved && availableLanguages().includes(saved) ? saved : DEFAULT_LOCALE
+}
+
+function subscribeLocale(listener: () => void): () => void {
+  localeListeners.add(listener)
+  return () => localeListeners.delete(listener)
+}
+
+function getLocaleSnapshot(): string {
+  if (!localeLoaded) {
+    localeLoaded = true
+    localeSnapshot = normalizeLocale(window.localStorage.getItem(STORAGE_KEY))
+  }
+  return localeSnapshot
+}
+
+function getServerLocaleSnapshot(): string {
+  return DEFAULT_LOCALE
+}
+
+function changeLocale(next: string): void {
+  window.localStorage.setItem(STORAGE_KEY, next)
+  localeSnapshot = next
+  for (const listener of localeListeners) listener()
+}
 
 /** 保存每个文本节点首次出现时的原文，切回源语言时用它还原。 */
 const originals = new WeakMap<Text, string>()
@@ -53,12 +91,11 @@ function applyToDom(locale: string): void {
 }
 
 export function LocaleProvider({ children }: { children: React.ReactNode }) {
-  const [locale, setLocaleState] = useState<string>(DEFAULT_LOCALE)
-
-  useEffect(() => {
-    const saved = window.localStorage.getItem(STORAGE_KEY)
-    if (saved) setLocaleState(saved)
-  }, [])
+  const locale = useSyncExternalStore(
+    subscribeLocale,
+    getLocaleSnapshot,
+    getServerLocaleSnapshot,
+  )
 
   useEffect(() => {
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en"
@@ -77,10 +114,7 @@ export function LocaleProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<LocaleContextValue>(() => {
     return {
       locale,
-      setLocale: (next) => {
-        window.localStorage.setItem(STORAGE_KEY, next)
-        setLocaleState(next)
-      },
+      setLocale: changeLocale,
       t: (source) => (locale === "zh" ? source : translate(locale, source)),
       languages: availableLanguages(),
     }

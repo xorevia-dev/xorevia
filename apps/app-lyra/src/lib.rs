@@ -1,11 +1,10 @@
 //! 内嵌版：把整套装配交给**宿主进程**。
 //!
-//! 与另外两个发行版的差别不在功能，而在**谁掌握进程**：
+//! 与独立版的差别不在功能，而在**谁掌握进程**：
 //!
 //! | 发行版 | 谁建 Runtime | 谁 `block_on` | 谁处理信号 |
 //! |--------|--------------|---------------|-----------|
-//! | `app`（web 管理版） | 自己的 `main.rs` | 自己的 `main.rs` | 框架内部信号监听 |
-//! | `app-atlas`（独立版） | 自己的 `main.rs` | 自己的 `main.rs` | 框架内部信号监听 |
+//! | `app-atlas`（独立版） | 自己的 `main.rs` | 自己的 `main.rs` | 独立版进程入口 |
 //! | **本 crate（内嵌版）** | **宿主** | **宿主** | **宿主** |
 //!
 //! 因此本 crate 刻意**不提供** `main`、不提供 `Runtime`、不提供 `serve()` 阻塞循环：
@@ -30,9 +29,11 @@
 //! 共享层只回答"业务长什么样"，每个发行版只回答"进程长什么样"。
 
 pub use xorevia_app_shared::state::AppState;
-// 宿主必须能关掉面板/MCP：内嵌方常把服务暴露到非回环地址，而 /api/panel/** 只有回环闸门、
-// 没有令牌鉴权，默认开着等于把运维面交出去。
-pub use xorevia_app_shared::{AssemblyConfig, LISTEN_ADDR, SERVICE_NAME, StaticMode, build, build_with};
+// 宿主必须能关掉面板/MCP：内嵌方常把服务暴露到非回环地址，而 /api/panel/** 依赖回环闸门，
+// 默认开着等于把运维面交给同机进程。
+pub use xorevia_app_shared::{
+    AssemblyConfig, LISTEN_ADDR, SERVICE_NAME, StaticMode, build, build_with,
+};
 
 #[cfg(feature = "embed-frontend")]
 include!(concat!(env!("OUT_DIR"), "/embedded_frontend.rs"));
@@ -72,7 +73,7 @@ pub fn api_app(addr: &str) -> Result<xorevia::App<AppState>, xorevia::AppError> 
 
 /// 构建期烘进二进制的前端资源表（单文件部署用）。
 ///
-/// 表由 `build.rs` 从 `src/frontend/web/`（或 `XOREVIA_EMBED_WEB_DIR`）生成，
+/// 表由 `build.rs` 从 `frontend/web/`（或 `XOREVIA_EMBED_WEB_DIR`）生成，
 /// 只在 `embed-frontend` feature 打开时含真实字节。`Bytes::from_static` 只包一层
 /// 引用计数，不为整棵前端产物做 memcpy。
 #[cfg(all(feature = "embed-frontend", feature = "static-engine"))]

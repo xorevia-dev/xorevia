@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 pub use config::ServerConfig;
@@ -105,9 +106,29 @@ impl ListenSpec {
     }
 }
 
+/// socket 级热重载请求：换监听套接字/QUIC 端点。
+///
+/// `resp` 让发起方（reload 回调）能同步等到绑定结果，决定"是否承认这次 reload 成功"：
+/// 绑定失败（端口被占等）时旧监听继续服务，回调据此保留旧配置。
+pub struct RebindRequest {
+    pub cfg: ServerConfig,
+    /// 新的监听端点（socket 级变更的核心）。空 = 沿用当前监听，仅换 cfg。
+    pub listens: Vec<ListenSpec>,
+    pub resp: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
 /// 服务器。
 pub struct Server<D: Dispatcher> {
     cfg: Arc<ServerConfig>,
+    /// 可原子替换的配置槽：accept 循环每连接读一次快照，reload 时换槽即可
+    /// 让连接级参数（超时/上限/头部/server_name 等）不重启生效。
+    /// `cfg` 是启动期用于绑定与日志的初始快照；运行期以本槽为准。
+    cfg_slot: Arc<crate::reload::ConfigSlot>,
+    /// socket 级热重载请求通道：`run` 在等待关闭信号时 select 处理。
+    /// 只有 socket 级字段（监听地址/backlog/listeners/dual_stack/http3）变更才发消息；
+    /// 连接级变更直接走 cfg_slot，不占这个通道。
+    rebind_tx: mpsc::UnboundedSender<RebindRequest>,
+    rebind_rx: Option<mpsc::UnboundedReceiver<RebindRequest>>,
     disp: Arc<D>,
     shutdown: Shutdown,
     listens: Vec<ListenSpec>,
@@ -141,8 +162,13 @@ impl<D: Dispatcher> Server<D> {
         disp: Arc<D>,
         shutdown: Shutdown,
     ) -> Server<D> {
+        let cfg_slot = crate::reload::ConfigSlot::new(cfg.clone());
+        let (rebind_tx, rebind_rx) = mpsc::unbounded_channel();
         Server {
             cfg: Arc::new(cfg),
+            cfg_slot,
+            rebind_tx,
+            rebind_rx: Some(rebind_rx),
             disp,
             shutdown,
             listens,
@@ -206,10 +232,22 @@ impl<D: Dispatcher> Server<D> {
         &self.cfg
     }
 
+    /// 可替换的配置槽：reload 回调在此换入新配置，让连接级参数不重启生效。
+    pub fn config_slot(&self) -> Arc<crate::reload::ConfigSlot> {
+        Arc::clone(&self.cfg_slot)
+    }
+
+    /// socket 级热重载的发送端：reload 回调检测到监听地址/backlog/QUIC 端点变化时，
+    /// 用本通道请求 `run` 重新绑定。连接级变更请用 `config_slot()`，不要走这里。
+    pub fn rebind_sender(&self) -> mpsc::UnboundedSender<RebindRequest> {
+        self.rebind_tx.clone()
+    }
+
     /// 启动服务：绑定 -> accept -> 等待关闭信号 -> 排空。
-    pub async fn run(self) -> std::io::Result<()> {
+    pub async fn run(mut self) -> std::io::Result<()> {
         let bound = self.listens.clone();
         let cfg = self.cfg.clone();
+        let cfg_slot = Arc::clone(&self.cfg_slot);
         let disp = self.disp.clone();
         let shutdown = self.shutdown.clone();
         let tls = clone_tls_handle(&self.tls);
@@ -217,75 +255,17 @@ impl<D: Dispatcher> Server<D> {
         let bound_addrs = Arc::clone(&self.bound);
 
         let mut tasks: JoinSet<()> = JoinSet::new();
-        let mut endpoints = Vec::with_capacity(bound.len());
-        for spec in bound {
-            let sockets = bind_sockets(&spec, &cfg)?;
-            endpoints.push(if spec.tls {
-                format!("https://{}", spec.addr)
-            } else {
-                format!("http://{}", spec.addr)
-            });
-            // 端口写 0 时，HTTP/3 的 UDP 必须跟随 TCP 实际分配的端口，
-            // 否则 `Alt-Svc` 宣告的端口与真正监听的端口对不上。
-            #[cfg(feature = "h3")]
-            let mut actual_addr = spec.addr;
-            for listener in sockets {
-                // 记下内核真正分配的地址（端口写 0 时与 spec.addr 不同）
-                if let Ok(actual) = listener.local_addr() {
-                    #[cfg(feature = "h3")]
-                    {
-                        actual_addr = actual;
-                    }
-                    if let Ok(mut b) = bound_addrs.lock() {
-                        b.push(actual);
-                    }
-                }
-                let cfg2 = cfg.clone();
-                let disp2 = disp.clone();
-                let sd = shutdown.clone();
-                let tls2 = clone_tls_handle(&tls);
-                let tls_for2 = tls_for.clone();
-                let spec2 = spec.clone();
-                tasks.spawn(async move {
-                    accept_loop(listener, spec2, cfg2, disp2, sd, tls2, tls_for2).await;
-                });
-            }
-
-            // HTTP/3：同一端口的 UDP 监听（QUIC 强制 TLS 1.3，明文端点不绑）
-            #[cfg(feature = "h3")]
-            if spec.tls && cfg.http3 {
-                let Some(acceptor) = clone_tls_handle(&tls) else {
-                    telemetry::log(
-                        Level::Error,
-                        "http3",
-                        "ServerConfig::http3 已开启，但该端点没有 TLS 证书；UDP 端点不会监听",
-                    );
-                    continue;
-                };
-                let udp = bind_udp(actual_addr, &cfg)?;
-                if let Ok(local) = udp.local_addr() {
-                    telemetry::log(
-                        Level::Info,
-                        "http3",
-                        &format!("HTTP/3（QUIC）已监听 udp://{local}"),
-                    );
-                }
-                let cfg2 = cfg.clone();
-                let disp2 = disp.clone();
-                let sd = shutdown.clone();
-                tasks.spawn(async move {
-                    http3::listen(udp, cfg2, disp2, sd, acceptor).await;
-                });
-            }
-            #[cfg(not(feature = "h3"))]
-            if spec.tls && cfg.http3 {
-                telemetry::log(
-                    Level::Error,
-                    "http3",
-                    "ServerConfig::http3 已开启，但编译期未启用 `h3` feature；UDP 端点不会监听",
-                );
-            }
-        }
+        let endpoints = bind_endpoints(
+            &bound,
+            &cfg,
+            &cfg_slot,
+            &disp,
+            &shutdown,
+            &tls,
+            &tls_for,
+            &bound_addrs,
+            &mut tasks,
+        )?;
 
         telemetry::log(
             Level::Info,
@@ -304,7 +284,61 @@ impl<D: Dispatcher> Server<D> {
             ),
         );
 
-        shutdown.wait_signal().await;
+        let mut rebind_rx = self.rebind_rx.take();
+        let mut current_cfg = cfg.clone();
+        let mut current_listens = bound.clone();
+
+        // 关闭信号的 future 必须在循环外 pin：rebind 处理期间不能 cancel 它，
+        // 否则"rebind 时正好收到 SIGTERM/Ctrl+C"会被吞掉，服务无法退出。
+        // 同时避免每轮重新注册 signal handler。
+        let signal = shutdown.wait_signal();
+        tokio::pin!(signal);
+
+        // 等待关闭信号，期间处理 socket 级热重载请求。
+        loop {
+            let got_signal = match rebind_rx.as_mut() {
+                Some(rx) => {
+                    tokio::select! {
+                        _ = &mut signal => true,
+                        req = rx.recv() => {
+                            match req {
+                                Some(RebindRequest { cfg: new_cfg, listens: new_listens, resp }) => {
+                                    let outcome = perform_rebind(
+                                        new_cfg,
+                                        new_listens,
+                                        &cfg_slot,
+                                        &disp,
+                                        &shutdown,
+                                        &tls,
+                                        &tls_for,
+                                        &bound_addrs,
+                                        &mut current_cfg,
+                                        &mut current_listens,
+                                        &mut tasks,
+                                    ).await;
+                                    let _ = resp.send(outcome);
+                                    false
+                                }
+                                // 所有发送端已释放：不会再有 reload，退化为纯等信号
+                                None => {
+                                    rebind_rx = None;
+                                    (&mut signal).await;
+                                    true
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    (&mut signal).await;
+                    true
+                }
+            };
+            if got_signal {
+                break;
+            }
+        }
+
         telemetry::log(
             Level::Info,
             "server",
@@ -316,13 +350,13 @@ impl<D: Dispatcher> Server<D> {
         );
         shutdown.drain();
 
-        if !shutdown.wait_until_idle(cfg.shutdown_timeout).await {
+        if !shutdown.wait_until_idle(current_cfg.shutdown_timeout).await {
             telemetry::log(
                 Level::Warn,
                 "server",
                 &format!(
                     "排空超时（{}），强制终止剩余 {} 个连接",
-                    fmt_dur(cfg.shutdown_timeout),
+                    fmt_dur(current_cfg.shutdown_timeout),
                     shutdown.active_conns()
                 ),
             );
@@ -341,6 +375,177 @@ impl<D: Dispatcher> Server<D> {
         );
         Ok(())
     }
+}
+
+/// 执行一次 socket 级热重载：换监听套接字 + QUIC 端点，不重建 Server/disp/在途连接。
+///
+/// 顺序：先 abort 上一代 listener 任务（drop 监听套接字）→ 用新配置绑定 →
+/// 成功则换配置槽；绑定失败则用旧配置重新绑定恢复监听，并返回错误让调用方
+/// 保留旧配置。在途连接是独立 tokio 任务，全程不受影响。
+#[allow(clippy::too_many_arguments)] // 与 bind_endpoints 共用同一组重载上下文，拆开只会增加借用与搬运。
+async fn perform_rebind<D: Dispatcher>(
+    cfg: ServerConfig,
+    listens: Vec<ListenSpec>,
+    cfg_slot: &Arc<crate::reload::ConfigSlot>,
+    disp: &Arc<D>,
+    shutdown: &Shutdown,
+    tls: &Option<TlsHandle>,
+    tls_for: &HashMap<SocketAddr, TlsHandle>,
+    bound_addrs: &Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    current_cfg: &mut Arc<ServerConfig>,
+    current_listens: &mut Vec<ListenSpec>,
+    tasks: &mut JoinSet<()>,
+) -> Result<(), String> {
+    // 1. 停掉上一代 listener 任务（不含在途连接——那些是独立 spawn 的）。
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    if let Ok(mut b) = bound_addrs.lock() {
+        b.clear();
+    }
+
+    // 2. 用新配置绑定。
+    let endpoints = bind_endpoints(
+        &listens,
+        &cfg,
+        cfg_slot,
+        disp,
+        shutdown,
+        tls,
+        tls_for,
+        bound_addrs,
+        tasks,
+    );
+
+    match endpoints {
+        Ok(eps) => {
+            cfg_slot.replace(cfg.clone());
+            *current_cfg = Arc::new(cfg);
+            *current_listens = listens;
+            telemetry::log(
+                Level::Info,
+                "reload",
+                &format!("socket 级热重载成功，新监听端点：{}", eps.join(" + ")),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            // 3. 新配置绑定失败：用旧配置恢复监听，避免服务彻底失去监听套接字。
+            telemetry::log(
+                Level::Error,
+                "reload",
+                &format!("socket 级热重载绑定失败（{e}），尝试恢复旧监听"),
+            );
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+            if let Ok(mut b) = bound_addrs.lock() {
+                b.clear();
+            }
+            match bind_endpoints(
+                current_listens,
+                current_cfg.as_ref(),
+                cfg_slot,
+                disp,
+                shutdown,
+                tls,
+                tls_for,
+                bound_addrs,
+                tasks,
+            ) {
+                Ok(_) => Err(format!("新配置绑定失败，已恢复旧监听：{e}")),
+                Err(restore) => Err(format!(
+                    "新配置绑定失败（{e}），且恢复旧监听也失败（{restore}）；服务监听已中断"
+                )),
+            }
+        }
+    }
+}
+
+/// 绑定所有监听端点并把它们的 accept 任务塞进 `tasks`。
+///
+/// 抽成函数是 socket 级热重载的关键：reload 时用新配置重新调用它即可换掉
+/// 整组监听套接字，而不重建 Server / disp / 在途连接（那些都是 tokio::spawn
+/// 独立存活）。调用前由调用方负责 abort 上一代 listener 任务并清空 bound_addrs。
+#[allow(clippy::too_many_arguments)]
+fn bind_endpoints<D: Dispatcher>(
+    bound: &[ListenSpec],
+    cfg: &ServerConfig,
+    cfg_slot: &Arc<crate::reload::ConfigSlot>,
+    disp: &Arc<D>,
+    shutdown: &Shutdown,
+    tls: &Option<TlsHandle>,
+    tls_for: &HashMap<SocketAddr, TlsHandle>,
+    bound_addrs: &Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    tasks: &mut JoinSet<()>,
+) -> std::io::Result<Vec<String>> {
+    let mut endpoints = Vec::with_capacity(bound.len());
+    for spec in bound {
+        let sockets = bind_sockets(spec, cfg)?;
+        endpoints.push(if spec.tls {
+            format!("https://{}", spec.addr)
+        } else {
+            format!("http://{}", spec.addr)
+        });
+        // 端口写 0 时，HTTP/3 的 UDP 必须跟随 TCP 实际分配的端口，
+        // 否则 `Alt-Svc` 宣告的端口与真正监听的端口对不上。
+        #[cfg(feature = "h3")]
+        let mut actual_addr = spec.addr;
+        for listener in sockets {
+            if let Ok(actual) = listener.local_addr() {
+                #[cfg(feature = "h3")]
+                {
+                    actual_addr = actual;
+                }
+                if let Ok(mut b) = bound_addrs.lock() {
+                    b.push(actual);
+                }
+            }
+            let slot2 = Arc::clone(cfg_slot);
+            let disp2 = disp.clone();
+            let sd = shutdown.clone();
+            let tls2 = clone_tls_handle(tls);
+            let tls_for2 = tls_for.clone();
+            let spec2 = spec.clone();
+            tasks.spawn(async move {
+                accept_loop(listener, spec2, slot2, disp2, sd, tls2, tls_for2).await;
+            });
+        }
+
+        // HTTP/3：同一端口的 UDP 监听（QUIC 强制 TLS 1.3，明文端点不绑）
+        #[cfg(feature = "h3")]
+        if spec.tls && cfg.http3 {
+            let Some(acceptor) = clone_tls_handle(tls) else {
+                telemetry::log(
+                    Level::Error,
+                    "http3",
+                    "ServerConfig::http3 已开启，但该端点没有 TLS 证书；UDP 端点不会监听",
+                );
+                continue;
+            };
+            let udp = bind_udp(actual_addr, cfg)?;
+            if let Ok(local) = udp.local_addr() {
+                telemetry::log(
+                    Level::Info,
+                    "http3",
+                    &format!("HTTP/3（QUIC）已监听 udp://{local}"),
+                );
+            }
+            let slot2 = Arc::clone(cfg_slot);
+            let disp2 = disp.clone();
+            let sd = shutdown.clone();
+            tasks.spawn(async move {
+                http3::listen(udp, slot2, disp2, sd, acceptor).await;
+            });
+        }
+        #[cfg(not(feature = "h3"))]
+        if spec.tls && cfg.http3 {
+            telemetry::log(
+                Level::Error,
+                "http3",
+                "ServerConfig::http3 已开启，但编译期未启用 `h3` feature；UDP 端点不会监听",
+            );
+        }
+    }
+    Ok(endpoints)
 }
 
 fn fmt_dur(d: std::time::Duration) -> String {
@@ -371,7 +576,7 @@ fn select_for_addr<T: Clone>(
 async fn accept_loop<D: Dispatcher>(
     listener: TcpListener,
     spec: ListenSpec,
-    cfg: Arc<ServerConfig>,
+    cfg_slot: Arc<crate::reload::ConfigSlot>,
     disp: Arc<D>,
     shutdown: Shutdown,
     tls: Option<TlsHandle>,
@@ -381,6 +586,8 @@ async fn accept_loop<D: Dispatcher>(
         if shutdown.is_draining() {
             return;
         }
+        // 每轮读一次当前配置快照：reload 换槽后，下一条连接即见新配置。
+        let cfg = cfg_slot.current();
         let accepted = match tokio::time::timeout(ACCEPT_POLL, listener.accept()).await {
             Ok(res) => res,
             Err(_) => continue,
@@ -454,6 +661,8 @@ async fn accept_loop<D: Dispatcher>(
                                                 local,
                                                 serial: xorevia_core::stats::next_connection_serial(),
                                                 secure: true,
+                                                // TLS 端点上 PROXY 头在加密层之前无意义，恒为直连。
+                                                proxy_rewritten: false,
                                             },
                                             disp2,
                                             &cfg2,

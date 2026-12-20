@@ -161,8 +161,7 @@ public:
             throw ConnectionError("invalid baseUrl: " + parsed.error);
         }
         origin_scheme_ = parsed.scheme;
-        origin_authority_ = parsed.host;
-        if (!parsed.port.empty()) origin_authority_ += ":" + parsed.port;
+        origin_authority_ = authority_of(parsed);
     }
 
     const std::string& base_url() const { return base_url_; }
@@ -186,9 +185,18 @@ public:
 
         HttpResponse res = detail::exchange(req);
         if (!res.error.empty()) {
-            throw ConnectionError(res.error + " (" + url + ")");
+            throw ConnectionError(res.error + " (" + detail::redact_url(url) + ")");
         }
-        Json parsed = res.body.empty() ? Json() : Json::parse(res.body);
+        // 非 JSON 的错误页（代理 503、HTML 维护页）不能把 HTTP 状态码吞掉：
+        // 先尽量解析，失败时保留空 Json，再按状态码抛出带 status 的 Error。
+        Json parsed;
+        if (!res.body.empty()) {
+            try {
+                parsed = Json::parse(res.body);
+            } catch (const JsonError&) {
+                parsed = Json();
+            }
+        }
         if (res.status < 200 || res.status >= 300) {
             throw to_error(res, parsed);
         }
@@ -364,26 +372,32 @@ private:
         return s;
     }
 
-    /// Enforce the shared transport policy: http/https only, and an absolute path must match the
+    /// 同一套 authority 口径：省略本 scheme 的默认端口，避免 baseUrl 写
+    /// ":80" 而最终 URL 不写端口时被误判成跨源。
+    static std::string authority_of(const detail::ParsedUrl& parsed) {
+        std::string authority = parsed.host;
+        const bool default_port = (parsed.scheme == "http" && parsed.port == "80")
+            || (parsed.scheme == "https" && parsed.port == "443");
+        if (!parsed.port.empty() && !default_port) authority += ":" + parsed.port;
+        return authority;
+    }
+
+    /// Enforce the shared transport policy: http/https only, and the FINAL URL must match the
     /// configured origin (baseUrl is operator config while a path may be built from user input).
+    /// Checking only absolute URLs misses "1/x" (port pivot to :80801) and "@evil.com/x"
+    /// (userinfo confusion), both of which would ship `default_headers_` to another origin.
     std::string resolve(const std::string& path, const std::string& query) const {
-        std::string url;
         const bool absolute = path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0;
-        if (absolute) {
-            detail::ParsedUrl parsed = detail::parse_url(path);
-            if (!parsed.valid) throw ConnectionError("invalid URL: " + parsed.error);
-            std::string authority = parsed.host;
-            if (parsed.port != "80" && parsed.port != "443") authority += ":" + parsed.port;
-            if (parsed.scheme != origin_scheme_ || authority != origin_authority_) {
-                throw ConnectionError("refusing absolute URL for " + parsed.scheme + "://" + authority +
-                                      ": client is bound to " + origin_scheme_ + "://" + origin_authority_);
-            }
-            url = path;
-        } else {
-            url = base_url_ + path;
-        }
+        std::string url = absolute ? path : base_url_ + path;
         if (!query.empty()) {
             url += (url.find('?') == std::string::npos ? "?" : "&") + query;
+        }
+        detail::ParsedUrl parsed = detail::parse_url(url);
+        if (!parsed.valid) throw ConnectionError("invalid URL: " + parsed.error);
+        const std::string authority = authority_of(parsed);
+        if (parsed.scheme != origin_scheme_ || authority != origin_authority_) {
+            throw ConnectionError("refusing cross-origin URL for " + parsed.scheme + "://" + authority +
+                                  ": client is bound to " + origin_scheme_ + "://" + origin_authority_);
         }
         return url;
     }

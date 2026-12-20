@@ -34,6 +34,8 @@ pub(crate) struct H2Service<D: Dispatcher> {
     server_name: String,
     secure: bool,
     trust_proxy: bool,
+    /// 对端来自 PROXY protocol 头（运维端点必须拒绝）
+    proxy_rewritten: bool,
     shutdown: Shutdown,
     /// HTTP/3 已启用时的 `Alt-Svc` 值；只在 TLS 连接上注入
     alt_svc: Option<String>,
@@ -50,6 +52,7 @@ impl<D: Dispatcher> xorevia_h2::Service for H2Service<D> {
         let server_name = self.server_name.clone();
         let secure = self.secure;
         let trust_proxy = self.trust_proxy;
+        let proxy_rewritten = self.proxy_rewritten;
         let shutdown = self.shutdown.clone();
         let alt_svc = self.alt_svc.clone();
         Box::pin(async move {
@@ -72,6 +75,9 @@ impl<D: Dispatcher> xorevia_h2::Service for H2Service<D> {
             req.extensions_mut()
                 .insert(xorevia_core::context::ServerName(server_name));
             req.extensions_mut().insert(TlsEstablished(secure));
+            req.extensions_mut().insert(xorevia_core::context::ProxyProtocolPeer(
+                proxy_rewritten,
+            ));
             let _in_flight = shutdown.request_guard();
             let mut resp = disp.dispatch(req, state).await;
             // Alt-Svc 只在 TLS 上注入（h2c 明文连接上宣告 h3 没有意义）
@@ -104,6 +110,9 @@ pub(crate) fn h2_config(cfg: &ServerConfig) -> xorevia_h2::H2Config {
         max_body_bytes: cfg.max_body_bytes,
         huffman: true,
         idle_timeout: cfg.keepalive_idle,
+        // 与 h1 的 `max_keepalive_requests` 共用同一个旋钮：h2 连接同样不能
+        // 靠一条 TCP 连接无限次派发业务任务（并发闸门只管"同时在途"，不管累计）。
+        max_requests: cfg.max_keepalive_requests,
         server_header: cfg.server_header.clone(),
     }
 }
@@ -114,6 +123,7 @@ pub(crate) struct Connection {
     pub local: SocketAddr,
     pub serial: u64,
     pub secure: bool,
+    pub proxy_rewritten: bool,
 }
 
 /// 服务一条已确定走 HTTP/2 的连接（TLS ALPN 或 h2c）。
@@ -134,6 +144,7 @@ where
         local,
         serial,
         secure,
+        proxy_rewritten,
     } = conn;
     let service = Arc::new(H2Service {
         state: disp.state(),
@@ -145,6 +156,7 @@ where
         server_name: cfg.server_name.clone().unwrap_or_default(),
         secure,
         trust_proxy: cfg.trust_proxy,
+        proxy_rewritten,
         shutdown: shutdown.clone(),
         alt_svc: cfg.alt_svc.clone(),
     });

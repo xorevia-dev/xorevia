@@ -24,10 +24,21 @@ fn default_limit() -> u32 {
     20
 }
 
+/// 页码上限：`offset = (page-1) * limit` 中 `page` 是客户端可控的 `u32`，
+/// 32 位目标上 `u32::MAX` 级页码会让乘法溢出（debug panic / release 回绕成
+/// 错误 offset）。100 万页 × 每页 200 条 = 2 亿条，真实数据集到不了这个深度，
+/// 超出即等价于"页码越界返回空页"。
+const MAX_PAGE: u32 = 1_000_000;
+
+/// 关键字截断上限（字节）：匹配逻辑会对 keyword 与每条记录各做一次
+/// `to_lowercase()`（`services::user::list`），超长关键字是纯 CPU/内存放大；
+/// URI 长度上限只是间接约束且依赖连接层配置，在入口统一收口。
+const MAX_KEYWORD_BYTES: usize = 256;
+
 impl PageQuery {
     /// 归一化后的分页参数。
     pub fn normalized(&self) -> (u32, u32) {
-        let page = self.page.max(1);
+        let page = self.page.clamp(1, MAX_PAGE);
         let limit = self.limit.clamp(1, 200);
         (page, limit)
     }
@@ -35,7 +46,20 @@ impl PageQuery {
     /// 起始下标。
     pub fn offset(&self) -> usize {
         let (page, limit) = self.normalized();
-        (page as usize - 1) * limit as usize
+        // 页码已被 MAX_PAGE 夹紧（32 位上乘积也远小于 usize::MAX）；
+        // saturating_mul 是纵深防御：上限将来若被调大，宁可给一个大
+        // offset 让分页返回空页，也不在 32 位 debug 构建里 panic。
+        (page as usize - 1).saturating_mul(limit as usize)
+    }
+
+    /// 关键字（按字节截断到 [`MAX_KEYWORD_BYTES`]，落在 UTF-8 字符边界上）。
+    pub fn keyword_truncated(&self) -> Option<&str> {
+        let k = self.keyword.as_deref()?;
+        let mut end = k.len().min(MAX_KEYWORD_BYTES);
+        while end > 0 && !k.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(&k[..end])
     }
 }
 
@@ -148,6 +172,38 @@ mod tests {
         assert_eq!(q2.offset(), 0);
         let q3: PageQuery = serde_json::from_str(r#"{"page":3,"limit":10}"#).unwrap();
         assert_eq!(q3.offset(), 20);
+    }
+
+    #[test]
+    fn absurd_page_number_is_capped_not_overflowed() {
+        // 32 位目标上 `(u32::MAX-1)*200` 会溢出；页码夹紧后 offset 是
+        // 一个大而合法的值（分页返回空页），任何平台都不 panic。
+        let q: PageQuery = serde_json::from_str(r#"{"page":4294967295,"limit":200}"#).unwrap();
+        assert_eq!(q.normalized(), (MAX_PAGE, 200));
+        assert_eq!(q.offset(), (MAX_PAGE as usize - 1) * 200);
+    }
+
+    #[test]
+    fn keyword_truncation_respects_char_boundaries() {
+        // 纯 ASCII：按字节截断
+        let q: PageQuery =
+            serde_json::from_str(&format!(r#"{{"keyword":"{}"}}"#, "a".repeat(300))).unwrap();
+        assert_eq!(q.keyword_truncated().unwrap().len(), MAX_KEYWORD_BYTES);
+
+        // 中文 3 字节/字符：256 不在字符边界上，必须退到 255，不 panic
+        let zh = "汉".repeat(200); // 600 字节
+        let q: PageQuery = serde_json::from_str(&format!(r#"{{"keyword":"{zh}"}}"#)).unwrap();
+        let got = q.keyword_truncated().unwrap();
+        assert!(got.len() <= MAX_KEYWORD_BYTES);
+        assert!(got.len() >= MAX_KEYWORD_BYTES - 2);
+        assert!(zh.starts_with(got), "截断结果必须是原串前缀");
+
+        // 短关键字原样返回
+        let q: PageQuery = serde_json::from_str(r#"{"keyword":"ab"}"#).unwrap();
+        assert_eq!(q.keyword_truncated(), Some("ab"));
+        // 缺省返回 None
+        let q: PageQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(q.keyword_truncated(), None);
     }
 
     #[test]

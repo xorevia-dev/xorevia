@@ -5,8 +5,8 @@
  * `XOREVIA_TEST_URL`) and assert on the actual wire. Env:
  *
  *   XOREVIA_TEST_BIN  path to the xorevia binary
- *                     (default ../../xorevia-atlas/target/debug/xorevia[.exe] ——
- *                      服务器二进制来自并列克隆的 atlas 仓库，本仓库的 Lyra 是库，不产二进制)
+ *                     (default ../../../target/debug/xorevia[.exe] ——
+ *                      服务器二进制来自同一主仓的 Atlas 发行版)
  *   XOREVIA_TEST_URL  use an already-running server instead of spawning one
  *
  * If neither a binary nor a URL is available the suite reports a skip rather than a false pass.
@@ -30,31 +30,11 @@ let skipped = false;
 function locateBinary(): string | undefined {
   if (process.env.XOREVIA_TEST_BIN) return process.env.XOREVIA_TEST_BIN;
   const exe = process.platform === "win32" ? "xorevia.exe" : "xorevia";
-  // 服务器二进制在并列克隆的 atlas 仓库里（Lyra 本身是库，没有 bin）：
-  // clients/node/test → 上溯 4 级到四仓父目录 → xorevia-atlas/target/…
+  // 服务器二进制由同一主仓的 Atlas 发行版生成：
+  // clients/node/test → 上溯 3 级到主仓根 → target/…
   const candidates = [
-    resolve(
-      import.meta.dirname,
-      "..",
-      "..",
-      "..",
-      "..",
-      "xorevia-atlas",
-      "target",
-      "debug",
-      exe,
-    ),
-    resolve(
-      import.meta.dirname,
-      "..",
-      "..",
-      "..",
-      "..",
-      "xorevia-atlas",
-      "target",
-      "release",
-      exe,
-    ),
+    resolve(import.meta.dirname, "..", "..", "..", "target", "debug", exe),
+    resolve(import.meta.dirname, "..", "..", "..", "target", "release", exe),
   ];
   return candidates.find((p) => existsSync(p));
 }
@@ -262,19 +242,77 @@ describe("xorevia-client (node)", () => {
     );
   });
 
+  it("redacts URL userinfo from origin errors", async () => {
+    await assert.rejects(
+      () => client.raw("http://user:super-secret-token@169.254.169.254/latest/meta-data/"),
+      (err: unknown) => {
+        const message = String(err);
+        assert.ok(err instanceof XoreviaConnectionError);
+        assert.ok(!message.includes("super-secret-token"), message);
+        return true;
+      },
+    );
+  });
+
+  it("redacts URL userinfo from transport errors too", async () => {
+    const failingFetch: typeof fetch = () => Promise.reject(new Error("socket exploded"));
+    const c = new XoreviaClient({
+      baseUrl: BASE.replace("://", "://user:super-secret-token@"),
+      fetch: failingFetch,
+    });
+    await assert.rejects(
+      () => c.raw("/api/health"),
+      (err: unknown) => {
+        const message = String(err);
+        assert.ok(err instanceof XoreviaConnectionError, message);
+        assert.ok(!message.includes("super-secret-token"), message);
+        return true;
+      },
+    );
+  });
+
+  it("rejects control characters even with an injected custom fetch", async () => {
+    let called = false;
+    const customFetch: typeof fetch = () => {
+      called = true;
+      return Promise.reject(new Error("should not be reached"));
+    };
+    const c = new XoreviaClient({ baseUrl: BASE, fetch: customFetch });
+    for (const path of ["/api/health\r\nX-Admin: 1", "/api/\u0000health"]) {
+      await assert.rejects(
+        () => c.raw(path),
+        (err: unknown) => err instanceof XoreviaConnectionError && /control character/.test(String(err)),
+      );
+    }
+    await assert.rejects(
+      () => c.raw("/api/health", { headers: { "X-Trace": "ok\r\nX-Admin: 1" } }),
+      (err: unknown) => err instanceof XoreviaConnectionError && /control character/.test(String(err)),
+    );
+    assert.equal(called, false, "校验必须在 fetch 之前发生");
+  });
+
   it("the per-request timeout covers the body read, not just the response headers", async () => {
     // A fetch that resolves its headers immediately but never finishes the body must still trip
     // the timeout; clearing the timer at header-arrival would leave `response.text()` hung forever.
     const slowBodyFetch: typeof fetch = (_input, init) => {
       const signal = (init as RequestInit | undefined)?.signal ?? null;
-      const body = new Promise<string>((_resolve, reject) => {
-        signal?.addEventListener("abort", () => {
-          const err = new Error("aborted");
-          err.name = "AbortError";
-          reject(err);
-        });
-      });
-      return Promise.resolve({ text: () => body } as unknown as Response);
+      const reader = {
+        read: () =>
+          new Promise<ReadableStreamReadResult<Uint8Array>>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => {
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }),
+        cancel: async () => {},
+      };
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        body: { getReader: () => reader },
+      } as unknown as Response);
     };
     const slow = new XoreviaClient({ baseUrl: BASE, timeoutMs: 60, fetch: slowBodyFetch });
     await assert.rejects(

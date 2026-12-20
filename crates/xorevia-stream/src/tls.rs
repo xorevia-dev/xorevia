@@ -323,7 +323,16 @@ mod tests {
     }
 
     impl Fixture {
-        fn generate(tag: &str, san: &str) -> Self {
+        /// 没有 openssl 的机器返回 None：与仓库其它 TLS e2e 一样跳过而不是
+        /// panic，否则"开发机上没装现签工具"会被误报成服务端回归。
+        fn generate(tag: &str, san: &str) -> Option<Self> {
+            if Command::new("openssl")
+                .arg("version")
+                .output()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return None;
+            }
             let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target/stream-tls")
@@ -355,11 +364,11 @@ mod tests {
                 "openssl 现签失败: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            Self {
+            Some(Self {
                 cert: std::fs::read(cert_path).unwrap(),
                 key: std::fs::read(key_path).unwrap(),
                 dir,
-            }
+            })
         }
     }
 
@@ -418,7 +427,10 @@ mod tests {
 
     #[test]
     fn fixture_builds_acceptor() {
-        let fixture = Fixture::generate("build", "DNS:localhost");
+        let Some(fixture) = Fixture::generate("build", "DNS:localhost") else {
+            eprintln!("跳过：本机没有 openssl");
+            return;
+        };
         let config = StreamTlsConfig::from_pem(&fixture.cert, &fixture.key).unwrap();
         assert!(config.acceptor().is_ok());
         assert_eq!(config.sni_count(), 0);
@@ -426,8 +438,13 @@ mod tests {
 
     #[test]
     fn adding_sni_keeps_config_valid() {
-        let base = Fixture::generate("base", "DNS:localhost");
-        let api = Fixture::generate("api", "DNS:api.example.com");
+        let (Some(base), Some(api)) = (
+            Fixture::generate("base", "DNS:localhost"),
+            Fixture::generate("api", "DNS:api.example.com"),
+        ) else {
+            eprintln!("跳过：本机没有 openssl");
+            return;
+        };
         let config = StreamTlsConfig::from_pem(&base.cert, &base.key)
             .unwrap()
             .add_sni("API.Example.com", &api.cert, &api.key)
@@ -438,8 +455,13 @@ mod tests {
 
     #[tokio::test]
     async fn tls_termination_proxies_and_selects_sni_certificate() {
-        let base = Fixture::generate("terminate-base", "DNS:localhost");
-        let api = Fixture::generate("terminate-api", "DNS:api.example.com");
+        let (Some(base), Some(api)) = (
+            Fixture::generate("terminate-base", "DNS:localhost"),
+            Fixture::generate("terminate-api", "DNS:api.example.com"),
+        ) else {
+            eprintln!("跳过：本机没有 openssl");
+            return;
+        };
         let echo = spawn_tcp_echo().await;
         let dir = std::env::temp_dir().join(format!("xorevia-stream-tls-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -512,7 +534,10 @@ mod tests {
 
     #[tokio::test]
     async fn alpn_and_tls12_mutations_rebuild_the_cached_acceptor_in_real_handshakes() {
-        let fixture = Fixture::generate("cache", "DNS:localhost");
+        let Some(fixture) = Fixture::generate("cache", "DNS:localhost") else {
+            eprintln!("跳过：本机没有 openssl");
+            return;
+        };
         let config = StreamTlsConfig::from_pem(&fixture.cert, &fixture.key).unwrap();
         let warmed = config.acceptor().unwrap();
         let config = config.alpn(["xorevia-test"]).allow_tls12(false);

@@ -346,9 +346,9 @@ pub fn status_json(status: StatusCode, msg: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
     use xorevia_core::context::PeerInfo;
     use xorevia_core::http::{Body, HeaderMap, Params};
-    use serde::Deserialize;
 
     #[derive(Clone)]
     struct NoState;
@@ -395,6 +395,22 @@ mod tests {
         }
     }
     impl<T: FromRequest<NoState>> ExtractIt for T {}
+
+    #[test]
+    fn json_extractor_rejects_deep_nesting_without_unwinding_the_process() {
+        // 默认递归上限必须把不可信深层 JSON 变成 4xx，而不是进程栈溢出。
+        // 2000 层远高于 serde_json 的默认 128 层限制，也远小于连接层报体上限。
+        let mut body = String::with_capacity(4001);
+        body.extend(std::iter::repeat_n('[', 2000));
+        body.push('0');
+        body.extend(std::iter::repeat_n(']', 2000));
+        let mut req = Request::post_json("/json", body);
+
+        match poll_ok(Json::<serde_json::Value>::extract(&mut req)) {
+            Ok(_) => panic!("超过递归上限的 JSON 必须拒绝"),
+            Err(err) => assert_eq!(err.status(), StatusCode::BAD_REQUEST),
+        }
+    }
 
     #[test]
     fn json_rejects_wrong_content_type() {

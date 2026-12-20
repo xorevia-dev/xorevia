@@ -6,6 +6,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+#[cfg(feature = "multipart")]
+use crate::routes::upload::UploadUsage;
 
 use crate::services::user::UserStore;
 use xorevia::RouteInfo;
@@ -26,6 +30,13 @@ pub struct AppState {
     /// 走状态字段而不是环境变量：框架的约定是"装配即配置"，
     /// 部署时改 `AppState` 的构造参数即可（默认落在 `target/uploads`，已被 gitignore）。
     pub upload_dir: PathBuf,
+    /// 上传目录累计字节上限（默认 1 GiB）。
+    pub upload_max_bytes: u64,
+    /// 上传文件保留期（默认 24 小时）；到期后在下一次上传时清理。
+    pub upload_ttl: Duration,
+    /// 当前上传目录已占用字节数（进程内近似值，用于准入控制）。
+    #[cfg(feature = "multipart")]
+    pub upload_quota: Arc<tokio::sync::Mutex<UploadUsage>>,
 }
 
 impl Default for AppState {
@@ -42,6 +53,10 @@ impl AppState {
             started_ms: xorevia::util::clock::now_millis(),
             route_table: Arc::new(RwLock::new(Vec::new())),
             upload_dir: crate::uploads_dir(),
+            upload_max_bytes: 1024 * 1024 * 1024,
+            upload_ttl: Duration::from_secs(24 * 60 * 60),
+            #[cfg(feature = "multipart")]
+            upload_quota: Arc::new(tokio::sync::Mutex::new(UploadUsage::default())),
         }
     }
 
@@ -53,9 +68,8 @@ impl AppState {
 
 /// 本进程实际生效的服务标识。
 ///
-/// **为什么不直接用 `SERVICE_NAME` 常量**：三个发行版会覆盖它（web 管理版叫
-/// `xorevia-server`，独立版/内嵌版用默认的 `xorevia`），而覆盖发生在运行期的
-/// `App::configure(|c| c.set_service(..))`。若 `/api/info` 读常量，
+/// **为什么不直接用 `SERVICE_NAME` 常量**：两个发行版可以在运行期覆盖它，
+/// 而覆盖发生在 `App::configure(|c| c.set_service(..))`。若 `/api/info` 读常量，
 /// 它报的可能是**编译期那个名字**，而 `Server:` 头里已经是别的 —— 自述失实。
 ///
 /// 实现用 `RwLock` 而不是 `OnceLock`：后者一旦写入就**再也不变**，而单元测试会在

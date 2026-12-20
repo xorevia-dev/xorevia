@@ -24,6 +24,7 @@
 //!   兼容裸 deflate）。`compress` 机制既然能产出 br，客户端不接受时就得能还原，
 //!   否则等于给老客户端发了一坨二进制。多层编码（`gzip, br`）不处理，保持原样。
 
+#[cfg(any(feature = "gzip", feature = "brotli-algo"))]
 use std::io::Read;
 use std::sync::Arc;
 
@@ -136,36 +137,48 @@ fn accepts(raw: Option<&[u8]>, coding: &str) -> bool {
 
 /// 响应的内容编码（只认本组件能还原的单层编码；多层/未知一律返回 `None`）。
 fn response_encoding(resp: &Response) -> Option<&'static str> {
+    #[cfg(any(feature = "gzip", feature = "brotli-algo"))]
     let value = resp.headers().get(KnownHeader::ContentEncoding)?;
+    #[cfg(any(feature = "gzip", feature = "brotli-algo"))]
     let value = std::str::from_utf8(value).ok()?.trim();
+    #[cfg(feature = "gzip")]
     if value.eq_ignore_ascii_case("gzip") || value.eq_ignore_ascii_case("x-gzip") {
-        Some("gzip")
-    } else if value.eq_ignore_ascii_case("br") {
-        Some("br")
-    } else if value.eq_ignore_ascii_case("deflate") {
-        Some("deflate")
-    } else {
+        return Some("gzip");
+    }
+    #[cfg(feature = "brotli-algo")]
+    if value.eq_ignore_ascii_case("br") {
+        return Some("br");
+    }
+    #[cfg(feature = "gzip")]
+    if value.eq_ignore_ascii_case("deflate") {
+        return Some("deflate");
+    }
+    {
         None
     }
 }
 
 /// 按编码解压；输出超过 `max` 或数据损坏都算失败（调用方保留原响应）。
+#[cfg(any(feature = "gzip", feature = "brotli-algo"))]
 fn decode(raw: &[u8], encoding: &str, max: usize) -> Result<Vec<u8>, String> {
     let limit = max as u64 + 1;
     let mut out = Vec::new();
     match encoding {
+        #[cfg(feature = "gzip")]
         "gzip" => {
             flate2::read::GzDecoder::new(raw)
                 .take(limit)
                 .read_to_end(&mut out)
                 .map_err(|e| format!("gzip 解压失败: {e}"))?;
         }
+        #[cfg(feature = "brotli-algo")]
         "br" => {
             brotli::Decompressor::new(raw, 4096)
                 .take(limit)
                 .read_to_end(&mut out)
                 .map_err(|e| format!("brotli 解压失败: {e}"))?;
         }
+        #[cfg(feature = "gzip")]
         "deflate" => {
             // 规范允许 zlib 包装；现实里也有服务器直接发裸 deflate，两种都试
             match flate2::read::ZlibDecoder::new(raw)
@@ -192,6 +205,13 @@ fn decode(raw: &[u8], encoding: &str, max: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 两个算法 feature 都关闭时，组件没有可解码的表示；保留原响应由上层
+/// `response_encoding` 提前返回，这里的错误只作为防御性兜底。
+#[cfg(not(any(feature = "gzip", feature = "brotli-algo")))]
+fn decode(_raw: &[u8], encoding: &str, _max: usize) -> Result<Vec<u8>, String> {
+    Err(format!("未支持的内容编码: {encoding}"))
+}
+
 fn note_vary(resp: &mut Response, token: &str) {
     let exists = resp.headers().get_all(KnownHeader::Vary).iter().any(|v| {
         std::str::from_utf8(v).ok().is_some_and(|line| {
@@ -208,12 +228,13 @@ fn xorevia_telemetry_log(msg: &str) {
     xorevia_telemetry::log(xorevia_telemetry::Level::Warn, "gunzip", msg);
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "gzip", feature = "brotli-algo")))]
 mod tests {
     use super::*;
     use xorevia_core::http::headers::KnownHeader;
     use xorevia_core::http::{Body, HeaderMap, Method, StatusCode};
     use xorevia_middleware::Endpoint;
+    #[cfg(any(feature = "gzip", feature = "brotli-algo"))]
     use std::io::Write;
 
     #[derive(Clone)]
@@ -231,12 +252,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "gzip")]
     fn gzip(data: &[u8]) -> Vec<u8> {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
         e.write_all(data).unwrap();
         e.finish().unwrap()
     }
 
+    #[cfg(feature = "gzip")]
     async fn run(layer: Gunzip, accept: Option<&str>, body: Vec<u8>) -> Response {
         run_encoded(layer, "gzip", accept, body).await
     }
@@ -262,6 +285,7 @@ mod tests {
         Next::new(&layers, &St, &Fixed(resp)).run(req).await
     }
 
+    #[cfg(feature = "gzip")]
     #[tokio::test]
     async fn decompresses_when_client_did_not_accept_gzip() {
         let plain = b"hello gunzip".to_vec();
@@ -275,6 +299,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gzip")]
     #[tokio::test]
     async fn leaves_gzip_when_client_accepts_it() {
         let body = gzip(b"hi");
@@ -284,6 +309,7 @@ mod tests {
         assert!(resp.headers().get(KnownHeader::Etag).is_some());
     }
 
+    #[cfg(feature = "gzip")]
     #[tokio::test]
     async fn q_zero_means_not_accepted() {
         let plain = b"q0".to_vec();
@@ -291,6 +317,7 @@ mod tests {
         assert_eq!(resp.body().as_bytes(), Some(plain.as_slice()));
     }
 
+    #[cfg(feature = "gzip")]
     #[tokio::test]
     async fn corrupt_gzip_is_left_untouched() {
         let body = b"not gzip".to_vec();
@@ -299,6 +326,7 @@ mod tests {
         assert!(resp.headers().get(KnownHeader::ContentEncoding).is_some());
     }
 
+    #[cfg(feature = "gzip")]
     #[tokio::test]
     async fn output_limit_keeps_original() {
         let plain = vec![b'x'; 1024];
@@ -308,6 +336,7 @@ mod tests {
         assert!(resp.headers().get(KnownHeader::ContentEncoding).is_some());
     }
 
+    #[cfg(feature = "brotli-algo")]
     fn brotli_bytes(data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         {
@@ -317,12 +346,14 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "gzip")]
     fn zlib_bytes(data: &[u8]) -> Vec<u8> {
         let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
         e.write_all(data).unwrap();
         e.finish().unwrap()
     }
 
+    #[cfg(feature = "brotli-algo")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn brotli_is_decoded_when_client_lacks_br() {
         let plain = b"brotli payload for an old client".to_vec();
@@ -345,6 +376,20 @@ mod tests {
         assert_ne!(kept.body().as_bytes().unwrap(), &plain[..]);
     }
 
+    #[cfg(all(feature = "gzip", not(feature = "brotli-algo")))]
+    #[tokio::test]
+    async fn br_is_untouched_when_brotli_decoder_is_not_compiled_in() {
+        let body = b"already encoded br bytes".to_vec();
+        let resp = run_encoded(Gunzip::new(), "br", None, body.clone()).await;
+        assert_eq!(resp.body().as_bytes(), Some(body.as_slice()));
+        assert_eq!(
+            resp.headers().get(KnownHeader::ContentEncoding),
+            Some(b"br".as_slice())
+        );
+        assert!(resp.headers().get(KnownHeader::Etag).is_some());
+    }
+
+    #[cfg(feature = "gzip")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn deflate_is_decoded_when_client_lacks_it() {
         let plain = b"zlib payload".to_vec();

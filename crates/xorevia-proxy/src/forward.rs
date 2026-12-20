@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use xorevia_core::context::{PeerInfo, UpstreamTrace};
 use xorevia_core::http::headers::KnownHeader;
 use xorevia_core::http::parser::{ParserLimits, Scan, scan_head};
 use xorevia_core::http::{Body, BodySender, HeaderMap, Method, Request, Response, Version};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
 
 use crate::balance::{Algorithm, BalancePolicy, Balancer, Exhaustion, HashKey};
 use crate::codec::{
@@ -55,6 +55,21 @@ fn may_reuse_stale_pool_slot(
         && give_back_left > 0
 }
 
+/// 陈旧的池化连接"还回额度"之后，是否还允许真的再换一次。
+///
+/// 额度返还只是 nginx 的 `peer.cached → tries++` 记账规则，不等于绕过
+/// `proxy_next_upstream off` / timeout / 非幂等闸门。
+fn retry_after_pooled_failure(
+    reused: bool,
+    retries_error: bool,
+    sent: bool,
+    may_repeat: bool,
+    replayable: bool,
+    within_budget: bool,
+) -> bool {
+    reused && retries_error && (!sent || may_repeat) && replayable && within_budget
+}
+
 /// 流式搬运任务需要的连接归属信息（聚合参数，避免入口越过 clippy 参数上限）。
 struct PumpMeta {
     /// 归还池用的键：必须与 `attempt` 里 `take` 的借出键（`scheme://authority`）
@@ -67,6 +82,18 @@ struct PumpMeta {
     /// 流式路径与原缓冲路径共用的总量上限。漏传的话 `Streaming::Always`
     /// 会让恶意上游用 1TB 的 Content-Length 无限滴灌，连接和下游都被钉住。
     max_response_bytes: usize,
+}
+
+/// 上游 `Content-Length` 必须先按 `u64` 校验，再收缩到平台 `usize`。
+/// 32 位发布目标上直接 `as usize` 会把 4 GiB 截成 0，进而污染连接池。
+fn checked_content_length(n: u64, max: usize) -> Result<usize, ProxyError> {
+    if n > max as u64 {
+        return Err(ProxyError::TooLarge(format!(
+            "上游声明报体 {n} 字节，超出上限 {max}"
+        )));
+    }
+    usize::try_from(n)
+        .map_err(|_| ProxyError::TooLarge(format!("上游声明报体 {n} 字节超出平台长度")))
 }
 
 /// 流式报体累计字节计数（`max_response_bytes` 的最后一道闸）。
@@ -965,8 +992,18 @@ impl Proxy {
                         budget += 1;
                         give_back_left -= 1;
                     }
-                    // 还回来的额度只够"再来一次"，仍要过 token 与可重放两道闸门
-                    if !safe_to_retry && !reused {
+                    // 还回来的额度只够"再来一次"，但仍要过与首次重试相同的所有闸门：
+                    // 旧实现只判断 `reused`，于是 `proxy_next_upstream off` 与
+                    // `proxy_next_upstream_timeout` 用尽后，陈旧的池化连接仍会再换一次。
+                    let pooled_retry = retry_after_pooled_failure(
+                        reused,
+                        self.policy.next_upstream.retries_error(&err),
+                        sent,
+                        may_repeat,
+                        upload.replayable(),
+                        within_budget,
+                    );
+                    if !safe_to_retry && !pooled_retry {
                         return Err(err);
                     }
                     if budget == 0 {
@@ -1558,13 +1595,10 @@ impl Proxy {
         match framing {
             BodyFraming::None => Ok(Vec::new()),
             BodyFraming::Length(n) => {
-                let n = n as usize;
-                if n > max {
-                    return Err(ProxyError::TooLarge(format!(
-                        "上游声明报体 {n} 字节，超出上限 {max}"
-                    )));
-                }
-                let need = head_len + n;
+                let n = checked_content_length(n, max)?;
+                let need = head_len
+                    .checked_add(n)
+                    .ok_or_else(|| ProxyError::TooLarge("上游响应头与报体长度溢出".into()))?;
                 while buf.len() < need {
                     if !self.fill(sock, buf).await? {
                         return Err(ProxyError::BadResponse(format!(
@@ -1751,15 +1785,7 @@ impl Proxy {
                     .await
                 }
                 BodyFraming::Length(n) => {
-                    pump_length(
-                        &mut sock,
-                        &mut carry,
-                        &tx,
-                        n as usize,
-                        read_timeout,
-                        &mut budget,
-                    )
-                    .await
+                    pump_length(&mut sock, &mut carry, &tx, n, read_timeout, &mut budget).await
                 }
                 BodyFraming::CloseDelimited => {
                     pump_until_eof(&mut sock, &mut carry, &tx, read_timeout, &mut budget).await
@@ -2103,17 +2129,12 @@ async fn pump_length(
     sock: &mut Conn,
     carry: &mut Vec<u8>,
     tx: &BodySender,
-    total: usize,
+    total: u64,
     timeout: Duration,
     budget: &mut BodyBudget,
 ) -> Result<(), ProxyError> {
     // 声明长度超限就不必再读一个字节，避免 1TB 的 CL 把任务钉在滴灌上。
-    if total > budget.max {
-        return Err(ProxyError::TooLarge(format!(
-            "上游声明报体 {total} 字节，超出上限 {}",
-            budget.max
-        )));
-    }
+    let total = checked_content_length(total, budget.max)?;
     let mut left = total;
     while left > 0 {
         let take = carry.len().min(left);
@@ -2158,6 +2179,29 @@ async fn pump_until_eof(
 #[cfg(test)]
 mod audit_tests {
     use super::*;
+
+    #[test]
+    fn content_length_is_checked_before_platform_narrowing() {
+        assert_eq!(checked_content_length(7, 16).expect("合法长度"), 7);
+        assert!(matches!(
+            checked_content_length(4_294_967_296, 16),
+            Err(ProxyError::TooLarge(_))
+        ));
+        assert!(matches!(
+            checked_content_length(u64::MAX, 16),
+            Err(ProxyError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn pooled_connection_does_not_bypass_next_upstream_policy() {
+        // 陈旧池化连接只返还 try 额度，不能绕过 off / timeout / 幂等闸门。
+        assert!(!retry_after_pooled_failure(true, false, false, true, true, true));
+        assert!(!retry_after_pooled_failure(true, true, false, true, true, false));
+        assert!(!retry_after_pooled_failure(true, true, true, false, true, true));
+        assert!(!retry_after_pooled_failure(true, true, false, true, false, true));
+        assert!(retry_after_pooled_failure(true, true, false, true, true, true));
+    }
 
     #[test]
     fn proxy_debug_redacts_sensitive_set_headers() {

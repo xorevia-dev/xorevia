@@ -11,6 +11,7 @@
 //     XOREVIA_TEST_URL=http://127.0.0.1:8080 ./build/cpp/xorevia_cpp_tests
 //
 // Without XOREVIA_TEST_URL (or with `--offline`) only the offline transport tests run.
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <ctime>
@@ -100,6 +101,15 @@ void test_url_parsing_and_scheme_policy() {
     check_throws([&] { c.raw("GET", "http://169.254.169.254/latest/meta-data/"); },
                  "foreign-origin absolute URL is refused");
 
+    // The origin check must run on the FINAL URL, not just on absolute paths:
+    // "1/x" pivots the port to :180801 and "@evil.com/x" confuses userinfo.
+    // Without this check `Authorization` from with_header() would be shipped
+    // to a different listener (CONTRACT.md: every request lands on the base origin).
+    check_throws_containing([&] { c.raw("GET", "1/x"); }, "cross-origin URL",
+                            "relative path cannot pivot the configured port");
+    check_throws_containing([&] { c.raw("GET", "@evil.com/x"); }, "cross-origin URL",
+                            "relative path cannot pivot the configured host");
+
     // An unreachable port is a transport failure, not an HTTP error.
     check_throws([] {
         xorevia::Client unreachable("http://127.0.0.1:18080");
@@ -174,6 +184,11 @@ void test_json_roundtrip() {
     Json emoji = Json::parse("\"\\ud83d\\ude00\"");
     check(emoji.as_string() == "\xf0\x9f\x98\x80", "surrogate pairs decode to UTF-8");
 
+    // Out-of-range integer literals must throw rather than casting an out-of-range double (UB).
+    check_throws([] { Json::parse("9999999999999999999999999999").as_int64(); },
+                 "40-digit integer throws instead of invoking UB");
+    check(Json::parse("1.0").as_int64() == 1, "decimal integer spelling still converts");
+
     // Malformed input must throw, never read past the end.
     check_throws([] { xorevia::Json::parse("{\"a\":"); }, "truncated object throws");
     check_throws([] { xorevia::Json::parse("[1,2"); }, "truncated array throws");
@@ -198,13 +213,18 @@ void test_probes(const std::string& base) {
     auto info = c.info();
     check(info.framework_name == "xorevia", "framework name is xorevia");
     check(!info.service.empty(), "service is reported");
-    bool h2_unwired = false;
+    const bool http2_feature =
+        std::find(info.features.begin(), info.features.end(), "http2") != info.features.end();
+    bool saw_h2 = false;
     for (const auto& e : info.extensions) {
         if (e.crate_name == "xorevia-h2") {
-            h2_unwired = !e.wired && !e.reason.empty();
+            saw_h2 = true;
+            // 接线状态必须跟随实际构建；未启用时必须给出原因。
+            check(e.wired == http2_feature, "xorevia-h2 wired follows features[http2]");
+            check(e.wired || !e.reason.empty(), "unwired xorevia-h2 reports a reason");
         }
     }
-    check(h2_unwired, "xorevia-h2 is listed wired:false with a reason");
+    check(saw_h2, "xorevia-h2 is present in the extension list");
 
     auto routes = c.routes();
     check(!routes.empty(), "route table is non-empty");

@@ -5,8 +5,8 @@ Like the Node suite and the framework's own e2e tests, these never mock HTTP: th
 
 Environment:
 
-* ``XOREVIA_TEST_BIN`` — path to the xorevia binary (default: the atlas sibling repo's
-  ``xorevia-atlas/target/debug/xorevia[.exe]`` —— Lyra 是库不产二进制，服务器二进制来自并列克隆的 atlas)
+* ``XOREVIA_TEST_BIN`` — path to the xorevia binary (default: the same repository's
+  ``xorevia/target/debug/xorevia[.exe]`` from the Atlas distribution)
 * ``XOREVIA_TEST_URL`` — use an already-running server instead of spawning one
 
 If neither is available the suite skips rather than reporting a false pass.
@@ -39,9 +39,9 @@ from xorevia_client import (  # noqa: E402
 
 PORT = 18632
 BASE = os.environ.get("XOREVIA_TEST_URL", f"http://127.0.0.1:{PORT}")
-# 服务器二进制在并列克隆的 atlas 仓库（Lyra 本身是库，没有 bin）：
-# clients/python/tests → 上溯 4 级到四仓父目录 → xorevia-atlas/target/…
-WORKSPACE_ROOT = Path(__file__).resolve().parents[4] / "xorevia-atlas"
+# 服务器二进制由同一主仓的 Atlas 发行版生成：
+# clients/python/tests → 上溯 3 级到主仓根 → target/…
+WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _locate_binary() -> Path | None:
@@ -143,8 +143,13 @@ class TestProbes(LiveServerCase):
         info = self.client.system.info()
         self.assertEqual(info["service"], "py-sdk-test")
         self.assertEqual(info["framework"]["name"], "xorevia")
-        unwired = {e["crate"] for e in info["extensions"] if not e["wired"]}
-        self.assertIn("xorevia-h2", unwired, f"unwired crates: {unwired}")
+        features = set(info["features"])
+        extensions = {e["crate"]: e for e in info["extensions"]}
+        self.assertIn("xorevia-h2", extensions)
+        h2 = extensions["xorevia-h2"]
+        self.assertEqual(h2["wired"], "http2" in features)
+        if not h2["wired"]:
+            self.assertTrue(h2["reason"])
 
     def test_metrics_json(self) -> None:
         m = self.client.system.metrics()
@@ -261,6 +266,15 @@ class TestTransport(unittest.TestCase):
         with self.assertRaises(XoreviaConnectionError) as ctx:
             client.raw("http://user@127.0.0.1:18632/api/health")
         self.assertIn("userinfo", str(ctx.exception))
+
+    def test_userinfo_password_is_redacted_from_errors(self) -> None:
+        client = xorevia("http://127.0.0.1:18632")
+        with self.assertRaises(XoreviaConnectionError) as ctx:
+            client.raw("http://user:super-secret-token@127.0.0.1:18632/api/health")
+        message = str(ctx.exception)
+        self.assertIn("userinfo", message)
+        self.assertNotIn("super-secret-token", message)
+        self.assertIn("***@", message)
 
     def test_absolute_path_on_same_origin_is_allowed(self) -> None:
         # Same-origin absolute URLs stay usable (some callers build them by hand).

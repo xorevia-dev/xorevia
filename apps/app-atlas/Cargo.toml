@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-app-atlas"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,8 @@ license.workspace = true
 publish = false
 description = "独立版（默认发行版）：单二进制 API 服务，像 nginx 一样直接起进程、不托管前端产物"
 
-# 定位：只要 /api，不要 web/。给微服务、sidecar、CLI 式后端用。
-# 与 web 管理版（app）的分界：**不挂静态引擎**，所以未命中路径一律 404 JSON，
+# 默认定位：只要 /api，不要 web/。给微服务、sidecar、CLI 式后端用。
+# [static] enabled = true 时才挂静态引擎；关闭时未命中路径一律 404 JSON，
 # 不会出现"接口 404 被 SPA 壳页吞成 200"这类混淆。
 [[bin]]
 name = "xorevia"
@@ -33,8 +33,8 @@ toml = { workspace = true }
 xorevia-core = { workspace = true }
 
 [features]
-# 与 app-shared / app 完全同一份 feature 表：三个发行版的裁剪口径必须一致，
-# 否则"某个能力在独立版里能开、在 web 管理版里开不了"会让文档说不清。
+# 与 app-shared 完全同一份 feature 表：两个发行版的裁剪口径必须一致，
+# 否则"某个能力在独立版里能开、在内嵌版里开不了"会让文档说不清。
 default = [
     "static-engine",
     "cache-control",
@@ -53,6 +53,8 @@ default = [
 ]
 
 static-engine = ["xorevia-app-shared/static-engine"]
+# 静态资源热更新（notify 文件监听 → 缓存失效），默认关闭。
+watch = ["static-engine", "xorevia-app-shared/watch"]
 # 编译期把前端产物烘进二进制（仅内嵌版用；三份 feature 表逐字一致）
 embed-frontend = []
 cache-control = ["xorevia-app-shared/cache-control"]
@@ -72,7 +74,7 @@ tls = ["xorevia-app-shared/tls"]
 http2 = ["xorevia-app-shared/http2"]
 http3 = ["xorevia-app-shared/http3"]
 multipart = ["xorevia-app-shared/multipart"]
-# ---- nginx 对齐模块（三个发行版与共享层的 feature 表必须逐字一致）----
+# ---- nginx 对齐模块（两个发行版与共享层的 feature 表必须逐字一致）----
 # nginx.conf 语法翻译（可选）：只映射能落到真实旋钮的指令，其余启动期报错。
 # 不开时 `--nginx-conf` 明确报"未编译"，不静默忽略。
 nginx-conf = []
@@ -122,6 +124,8 @@ proxy-cache = ["xorevia-app-shared/proxy-cache"]
 geoip = ["xorevia-app-shared/geoip"]
 dav = ["xorevia-app-shared/dav"]
 referer = ["xorevia-app-shared/referer"]
+# 中文语言包（编译期数据 crate；默认英文，`[i18n].locale` 切换）
+i18n-zh = ["xorevia-app-shared/i18n-zh"]
 # 运维面板（/api/panel/**）：组件包 xorevia-panel，随 default 开启（配置可关）
 panel = ["xorevia-app-shared/panel"]
 # AI MCP 服务端：组件包 xorevia-mcp，随 default 开启（配置可关）

@@ -1,3 +1,9 @@
+<p align="center">
+  <img src="https://resources.xorevia.net/ico/xorevia.png" alt="Xorevia" width="96" />
+</p>
+
+English | [简体中文](README_ZH.md)
+
 # xorevia-client (C++17)
 
 Official C++ client for the **Xorevia** web framework.
@@ -78,6 +84,9 @@ Same rules as the Node/Python/Go SDKs:
 - request input (path/query, method, headers, `content_type` for direct `detail::exchange` callers)
   carrying CR/LF or other control characters is refused — it would upgrade request input into HTTP
   request splitting;
+- `timeout_ms` is a total connect/send/receive deadline, not a per-recv idle timeout (DNS resolution
+  remains bounded by the operating system resolver); response headers are capped at 64 KiB and the
+  full response at 64 MiB.
 - the transport opens **one connection per request** and reads until close (`Connection: close`).
 
 ## Deliberate limitations

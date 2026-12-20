@@ -71,8 +71,9 @@ where
         let mut auth = Request::get(&self.target);
         // 复制原始头（鉴权服务常用 Cookie / Authorization / X-Api-Key）
         *auth.headers_mut() = original.headers().clone();
-        auth.headers_mut().remove(KnownHeader::ContentLength);
-        auth.headers_mut().remove(KnownHeader::TransferEncoding);
+        // 同名多行必须全部移除；只删首个会给无报体子请求留下旧的分帧头。
+        auth.headers_mut().remove_all(KnownHeader::ContentLength);
+        auth.headers_mut().remove_all(KnownHeader::TransferEncoding);
         // `x-original-uri` 保持 nginx `$request_uri` 的语义（原始未解码）；
         // `x-original-uri-decoded` 与主路由**同口径**（`decoded_path()`）。
         // 鉴权端点做路径授权必须用后者：`/%61dmin` 在原始串里不匹配 `/admin`
@@ -85,9 +86,9 @@ where
         );
         auth.headers_mut()
             .insert("x-original-method", original.method().as_str());
-        if let Some(addr) = original.remote_addr() {
-            auth.set_remote_addr(addr);
-        }
+        // 鉴权子请求也必须保留 PeerInfo / TLS 等连接事实：授权端点若用
+        // ACL、限流或 `is_secure()` 做决定，不能因为重建请求而看成"无来源"。
+        auth.inherit_connection_facts_from(original);
         auth
     }
 }

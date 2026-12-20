@@ -48,6 +48,23 @@ fn fields(pairs: &[(&str, &str)]) -> Vec<Field> {
         .collect()
 }
 
+#[test]
+fn method_outside_token_charset_is_rejected_before_it_reaches_the_upstream() {
+    // ":method: GET /admin" 经代理会被原样写成 "GET /admin /public HTTP/1.1"，
+    // 本地 ACL 却只看到 :path=/public；必须在摄入时就拒绝非 token 方法。
+    let mut state = new_request_state();
+    let err = state.apply_request_headers(
+        client_bidi(0),
+        fields(&[
+            (":method", "GET /admin"),
+            (":path", "/public"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+        ]),
+    );
+    assert!(err.is_err(), "含空格的 :method 必须拒绝，不能转发给上游");
+}
+
 fn headers_frame(pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut pairs = pairs.to_vec();
     if pairs.iter().any(|(name, _)| *name == ":scheme")

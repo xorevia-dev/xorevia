@@ -113,6 +113,15 @@ impl Conn {
     ) -> Result<Option<String>, ConnError> {
         loop {
             if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                // 上限判定必须落在**这一行**上，而不是"读缓冲区当前有多长"：
+                // 旧实现先找换行再判 buf.len()，而读取一次最多 4096 字节，
+                // 于是配置的 512 字节上限实际会放过约 4.5 KB 的单行。
+                // CRLF 属于行终止符，不计入命令长度；否则恰好达到上限的
+                // 合法行会在读取下一个 '\n' 之前或此处被多算一个 '\r'。
+                let content_len = pos - usize::from(pos > 0 && self.buf[pos - 1] == b'\r');
+                if content_len > self.max_line {
+                    return Err(ConnError::TooLong(content_len));
+                }
                 let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
                 line.pop(); // '\n'
                 if line.last() == Some(&b'\r') {
@@ -121,13 +130,25 @@ impl Conn {
                 return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
             }
 
-            if self.buf.len() > self.max_line {
-                return Err(ConnError::TooLong(self.buf.len()));
+            // 尚未见到换行时，末字节的 '\r' 可能是终止符的一部分，暂时不计入
+            // 内容长度。读取额度按"内容 + CR + LF"预留；真正超长的行仍会在
+            // 达到上限且没有可等待的 CR/LF 余量时立即拒绝。
+            let trailing_cr = usize::from(self.buf.last() == Some(&b'\r'));
+            let content_len = self.buf.len() - trailing_cr;
+            if content_len > self.max_line {
+                return Err(ConnError::TooLong(content_len));
+            }
+            let remaining = self
+                .max_line
+                .saturating_add(2)
+                .saturating_sub(self.buf.len());
+            if remaining == 0 {
+                return Err(ConnError::TooLong(content_len));
             }
 
             let io = self.io.as_mut().ok_or(ConnError::Closed)?;
             let mut chunk = [0u8; 4096];
-            let n = tokio::time::timeout(timeout, io.read(&mut chunk))
+            let n = tokio::time::timeout(timeout, io.read(&mut chunk[..remaining.min(4096)]))
                 .await
                 .map_err(|_| ConnError::Timeout)??;
             if n == 0 {
@@ -199,5 +220,81 @@ impl Conn {
             .map_err(ConnError::Io)?;
         self.io = Some(tls);
         Ok(())
+    }
+}
+
+/// 单行上限必须按"这一行"判定：一次 4096B 的 read 不能让 512B 的配置
+/// 悄悄放过约 4.5KB 的命令行（所有客户端协议处理器都走这个 reader）。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 端口由内核分配，避免测试之间争抢固定端口。
+    async fn pair(max_line: usize) -> (Conn, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定临时端口");
+        let addr = listener.local_addr().expect("本地地址");
+        let client = tokio::net::TcpStream::connect(addr).await.expect("连接");
+        let (server, _) = listener.accept().await.expect("接受连接");
+        (Conn::new(StreamIo::plain(server), max_line), client)
+    }
+
+    #[tokio::test]
+    async fn crlf_is_not_counted_towards_the_configured_line_limit() {
+        let (mut conn, mut peer) = pair(5).await;
+        peer.write_all(b"ABCDE\r\n").await.expect("写入完整行");
+        assert_eq!(
+            conn.read_line(Duration::from_secs(1))
+                .await
+                .expect("恰好上限"),
+            "ABCDE"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_content_byte_over_the_limit_is_rejected_even_before_lf() {
+        let (mut conn, mut peer) = pair(5).await;
+        peer.write_all(b"ABCDEF\r\n").await.expect("写入超长行");
+        let err = conn
+            .read_line(Duration::from_secs(1))
+            .await
+            .expect_err("六个内容字节必须拒绝");
+        assert!(matches!(err, ConnError::TooLong(6)), "实际 {err:?}");
+    }
+
+    #[tokio::test]
+    async fn lf_only_lines_keep_the_same_content_limit() {
+        let (mut conn, mut peer) = pair(5).await;
+        peer.write_all(b"ABCDE\n").await.expect("写入 LF 行");
+        assert_eq!(
+            conn.read_line(Duration::from_secs(1))
+                .await
+                .expect("恰好上限"),
+            "ABCDE"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_line_limit_is_enforced_not_overshot_by_a_chunk() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定临时端口");
+        let addr = listener.local_addr().expect("对端地址");
+        let client = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.expect("连接");
+            s.write_all(b"USER ").await.expect("写");
+            s.write_all(&vec![b'a'; 2000]).await.expect("写");
+            s.write_all(b"\r\n").await.expect("写");
+            s
+        });
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut conn = Conn::new(StreamIo::plain(tcp), 512);
+        let err = conn
+            .read_line(Duration::from_secs(1))
+            .await
+            .expect_err("超长行必须被拒绝");
+        assert!(matches!(err, ConnError::TooLong(_)), "实际 {err:?}");
+        client.await.expect("客户端任务");
     }
 }

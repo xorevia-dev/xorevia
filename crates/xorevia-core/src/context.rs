@@ -25,6 +25,15 @@ pub struct PeerInfo {
     pub trust_proxy: bool,
 }
 
+/// 标记：当前连接的权威对端地址来自 PROXY protocol 头，而非 socket 直连对端。
+///
+/// 面板/MCP 这类只认回环直连的运维端点必须拒绝该标记：PROXY 头由客户端
+/// 自行声明，即使只在可信网段解析，也足以让同机反代把公网请求伪装成回环。
+/// 独立版在配置层禁止 `[panel]` 与 `proxy_protocol` 同开；内嵌版没有配置
+/// 解析层，靠这道运行时闸门兜底。
+#[derive(Clone, Copy, Debug)]
+pub struct ProxyProtocolPeer(pub bool);
+
 /// 连接级事实：`$server_addr` / `$server_port` / `$connection` / `$connection_requests`。
 ///
 /// 由连接层（HTTP/1.1、HTTP/2、HTTP/3）逐请求写入。`serial` 是进程内单调递增的
@@ -59,6 +68,33 @@ pub struct TlsEstablished(pub bool);
 /// `RedirectHttps` 对 https 客户端无限跳转（第九轮 T-4）。
 /// 本标记只补 XFP 的信任资格，不参与任何客户端 IP 判定。
 pub struct TrustedProxyHop;
+
+/// 可跨内部重派发保留的连接事实快照（13 C-233）。
+///
+/// `Request` 被内层消费后，错误页 / `try_files` 无法再从原请求读取扩展，
+/// 因此在派发前先复制这份全 `Copy` 的快照。不要把请求 ID、登录用户、
+/// 路由参数或上游 trace 放进这里：它们属于某一次请求，不应被内部 GET 继承。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionFacts {
+    pub remote_addr: Option<SocketAddr>,
+    pub peer: Option<PeerInfo>,
+    pub proxy_protocol_peer: Option<ProxyProtocolPeer>,
+    pub tls: Option<TlsEstablished>,
+    pub trusted_proxy_hop: bool,
+}
+
+impl ConnectionFacts {
+    /// 从请求扩展提取快照；只读取，不消费请求。
+    pub fn from_request(req: &crate::http::Request) -> Self {
+        Self {
+            remote_addr: req.remote_addr(),
+            peer: req.extensions().get::<PeerInfo>().copied(),
+            proxy_protocol_peer: req.extensions().get::<ProxyProtocolPeer>().copied(),
+            tls: req.extensions().get::<TlsEstablished>().copied(),
+            trusted_proxy_hop: req.extensions().contains::<TrustedProxyHop>(),
+        }
+    }
+}
 
 /// 请求 ID（由 `trace` 组件写入 `Request::extensions`，由 `RequestId` 提取器读取）。
 #[derive(Clone, Debug, PartialEq, Eq)]

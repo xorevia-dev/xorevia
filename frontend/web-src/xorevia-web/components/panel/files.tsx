@@ -11,13 +11,19 @@
  * 以后端的为准 —— 这也是为什么删除失败时要把服务端的错误原样显示出来。
  */
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { humanBytes, panel, type FileEntry, type FileList } from "@/lib/panel-api"
 
 export function Files() {
   const [cwd, setCwd] = useState<string>("")
-  const [data, setData] = useState<FileList | null>(null)
+  // 初始值直接表达"尚未选择目录"，无需挂载后再同步设置一次。
+  const [data, setData] = useState<FileList | null>({
+    path: "",
+    parent: null,
+    entries: [],
+    protected_root: true,
+  })
   const [err, setErr] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [editing, setEditing] = useState<{ path: string; content: string } | null>(null)
@@ -33,12 +39,6 @@ export function Files() {
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     }
-  }, [])
-
-  // 首次进入给一个空列表：让用户自己输入绝对路径开始。
-  // （不预设 C:\ 或 /：预设错会让用户以为"面板坏了"，而空列表 + 提示更明确。）
-  useEffect(() => {
-    setData({ path: "", parent: null, entries: [], protected_root: true })
   }, [])
 
   const open = async (e: FileEntry) => {

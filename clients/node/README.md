@@ -1,3 +1,9 @@
+<p align="center">
+  <img src="https://resources.xorevia.net/ico/xorevia.png" alt="Xorevia" width="96" />
+</p>
+
+English | [简体中文](README_ZH.md)
+
 # @xorevia-dev/client (JavaScript / TypeScript)
 
 Official client for the Xorevia web framework.

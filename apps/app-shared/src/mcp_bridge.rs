@@ -423,10 +423,14 @@ mod sites_tool {
             serde_json::from_value(args).map_err(|e| format!("站点配置不合法: {e}"))?;
         site.validate().map_err(|e| e.to_string())?;
         let name = site.name.clone();
-        sites::shared()
-            .lock()
-            .expect("站点库 poisoned")
-            .insert(name.clone(), site);
+        let shared = sites::shared();
+        let mut store = shared.lock().expect("站点库 poisoned");
+        // 与面板 REST `create_target` 的 409 语义一致：AI 工具不能借 insert
+        // 静默改写同名站点的 root/upstream（那等于绕过操作者确认改配置）。
+        if store.contains_key(&name) {
+            return Err(format!("站点已存在: {name}"));
+        }
+        store.insert(name.clone(), site);
         Ok(json!({ "ok": true, "name": name }))
     }
 
@@ -451,6 +455,40 @@ mod sites_tool {
                 Ok(json!({ "ok": true, "enabled": now }))
             }
             None => Err(format!("站点不存在: {name}")),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn create_does_not_silently_overwrite_an_existing_site() {
+            let name = format!(
+                "mcp-duplicate-{}",
+                std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+            );
+            let _ = remove(&name);
+            let root = std::env::temp_dir();
+            let args = |listen: u16| {
+                json!({
+                    "name": name,
+                    "listen": listen,
+                    "kind": "static",
+                    "root": root.to_string_lossy(),
+                })
+            };
+            create(args(18_080)).expect("首次创建应成功");
+            let err = create(args(18_081)).expect_err("同名第二次创建必须拒绝");
+            assert!(err.contains("站点已存在"), "{err}");
+            let saved = sites::shared()
+                .lock()
+                .expect("站点库 poisoned")
+                .get(&name)
+                .expect("原站点仍在")
+                .clone();
+            assert_eq!(saved.listen, 18_080, "失败的创建不得覆盖原配置");
+            remove(&name).expect("清理测试站点");
         }
     }
 }

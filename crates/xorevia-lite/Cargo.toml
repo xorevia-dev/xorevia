@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-lite"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,9 +26,10 @@ default = []
 # 门面上的 `hot-reload` / `tls-reload`（无任何实现）、`gzip` / `brotli-algo`（等价于 `compress`
 # 的空别名）、`minimal`（空别名，真正的裁剪机制是 `default-features = false`）、
 # `precompress`（编译期没有判定点，预压缩是 `ServeDir::precompressed` 运行时开关）均已删除，
-# 本包不再转发——不要重新加回，理由见 `src/crates/xorevia/Cargo.toml` 的注释。
+# 本包不再转发——不要重新加回，理由见 `crates/xorevia/Cargo.toml` 的注释。
 # 每一项都转发到门面的同名 feature：静态资源
 static-engine = ["xorevia/static-engine"]
+watch = ["static-engine", "xorevia/watch"]
 cache-control = ["xorevia/cache-control"]
 range = ["xorevia/range"]
 compress = ["gzip", "brotli-algo", "xorevia/compress"]
@@ -57,6 +58,8 @@ mail-tls = ["xorevia/mail-tls"]
 # 四层代理（nginx --with-stream）：`stream` 明文/透传，`stream-tls` 追加 TLS
 stream = ["xorevia/stream"]
 stream-tls = ["xorevia/stream-tls"]
+# 中文语言包（编译期数据 crate；默认英文，打开后由 `[i18n].locale` 切换）
+i18n-zh = ["xorevia/i18n-zh"]
 # 运维面板（/api/panel/**）：2026-11-11 从 app 装配层抽出的组件包
 panel = ["xorevia/panel"]
 # AI MCP 服务端：2026-11-12 新增

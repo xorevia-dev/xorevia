@@ -78,6 +78,18 @@ impl FileBody {
             file: Some(Arc::new(file)),
         }
     }
+
+    /// 打开用于发送的文件：优先复用已验证句柄，没有句柄时才按路径打开。
+    ///
+    /// H1/H2/H3 与内部物化路径必须共用这一入口。否则某一协议若重新按 `path`
+    /// 打开，静态引擎在 canonicalize/对象身份检查之后防止的 symlink/junction
+    /// 替换就仍可在该协议上生效。
+    pub async fn open_for_send(&self) -> io::Result<tokio::fs::File> {
+        match self.file.as_ref() {
+            Some(file) => Ok(tokio::fs::File::from_std(file.try_clone()?)),
+            None => tokio::fs::File::open(self.path.as_ref()).await,
+        }
+    }
 }
 
 /// 报体。
@@ -174,7 +186,7 @@ impl Body {
                         "file body exceeds limit",
                     ));
                 }
-                let mut file = tokio::fs::File::open(&*f.path).await?;
+                let mut file = f.open_for_send().await?;
                 use tokio::io::{AsyncReadExt, AsyncSeekExt};
                 if f.start > 0 {
                     file.seek(io::SeekFrom::Start(f.start)).await?;
@@ -285,6 +297,34 @@ mod tests {
         let err = Body::file_range(&path, 0, 8).into_bytes_async(8).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_handle_is_used_after_the_path_disappears() {
+        let path = std::env::temp_dir().join(format!(
+            "xorevia-body-verified-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"verified-bytes").unwrap();
+        let opened = std::fs::File::open(&path).unwrap();
+        let body = FileBody::with_verified_file(
+            &path,
+            0,
+            14,
+            Bytes::new(),
+            opened,
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        let mut reopened = body.open_for_send().await.expect("句柄不依赖路径存在");
+        use tokio::io::AsyncReadExt;
+        let mut got = Vec::new();
+        reopened.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"verified-bytes");
     }
 
     #[tokio::test]

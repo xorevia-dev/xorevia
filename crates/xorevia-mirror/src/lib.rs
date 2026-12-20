@@ -162,12 +162,12 @@ fn mirrored_request(req: &Request) -> Option<Request> {
     };
     let target = req.uri().path_and_query();
     let mut copy = Request::build(req.method().clone(), &target, req.headers().clone(), body)?;
-    if let Some(addr) = req.remote_addr() {
-        copy.set_remote_addr(addr);
-    }
+    // 镜像副本代表同一来源的请求；丢失 PeerInfo 会让影子端点的 ACL/限流
+    // 把所有副本当成无来源，也会让 https 变量与原请求不一致。
+    copy.inherit_connection_facts_from(req);
     if !matches!(copy.body(), Body::Fixed(_)) {
-        copy.headers_mut().remove(KnownHeader::ContentLength);
-        copy.headers_mut().remove(KnownHeader::TransferEncoding);
+        copy.headers_mut().remove_all(KnownHeader::ContentLength);
+        copy.headers_mut().remove_all(KnownHeader::TransferEncoding);
     }
     Some(copy)
 }

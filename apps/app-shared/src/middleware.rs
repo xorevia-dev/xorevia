@@ -15,7 +15,7 @@ use crate::state::AppState;
 /// 给每个响应加一个 `X-Powered-By` 头，便于前端/运维辨识后端服务。
 ///
 /// 读**运行期**生效的服务名（`state::service_name()`）而不是编译期常量 `SERVICE_NAME`：
-/// 三个发行版会覆盖服务名（web 管理版叫 `xorevia-server`），写死常量会让
+/// 两个发行版可以在运行期覆盖服务名，写死常量会让
 /// `Server:` 头与 `X-Powered-By` 报两个不同的名字 —— 同一个进程里自相矛盾，
 /// 运维按 `X-Powered-By` 找服务时会找错。
 pub fn process_time() -> Arc<dyn Middleware<AppState>> {
@@ -26,16 +26,31 @@ pub fn process_time() -> Arc<dyn Middleware<AppState>> {
     })
 }
 
-/// 简单令牌校验：`/api/admin/**` 需要 `X-Admin-Token: secret`。
+/// `/api/admin/**` 的令牌闸门（审计 M-3）。
 ///
-/// ⚠️ 仅作示范：`secret` 是写死的演示值，当前装配里没有真实的 `/api/admin`
-/// 业务路由。要挂真实管理接口时，必须改为从状态注入令牌，绝不能沿用演示值。
-pub struct AdminGuard;
+/// **无令牌配置时 fail-closed**：`/api/admin/**` 一律 403，即使请求带着旧演示值
+/// `X-Admin-Token: secret` 也不放行——旧实现把演示口令写死在源码里，等于"配置了
+/// 一个所有人都读得到的令牌"。当前装配没有真实的 `/api/admin` 业务路由，
+/// 恒 403 对诚实客户端零影响，而误挂的路由只会被挡住、不会裸奔。
+/// 将来挂真实管理接口时用 [`AdminGuard::with_token`] 注入令牌，
+/// 绝不能把口令写回源码。
+pub struct AdminGuard {
+    token: Option<Arc<str>>,
+}
 
 impl AdminGuard {
+    /// 无令牌：`/api/admin/**` 全部拒绝（fail-closed，见类型文档）。
     #[allow(clippy::new_ret_no_self)] // builder 统一返回中间件层。
     pub fn new() -> Arc<dyn Middleware<AppState>> {
-        Arc::new(AdminGuard)
+        Arc::new(AdminGuard { token: None })
+    }
+
+    /// 注入真实令牌（常量时间比较）；空白令牌是装配错误，直接 panic 暴露。
+    #[allow(clippy::new_ret_no_self)] // builder 统一返回中间件层。
+    pub fn with_token(token: impl Into<String>) -> Arc<dyn Middleware<AppState>> {
+        let token: Arc<str> = token.into().into();
+        assert!(!token.trim().is_empty(), "admin token must not be blank");
+        Arc::new(AdminGuard { token: Some(token) })
     }
 }
 
@@ -69,36 +84,50 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// 校验逻辑（框架通过 `middleware_fn!` 把它接到 `Middleware` trait 上）。
+/// 校验逻辑：前缀判定走**解码后**的路径（路由也按解码路径匹配，用原始
+/// `req.path()` 会让 `/api/%61dmin/**` 直达 Handler 而绕过令牌校验）。
 ///
-/// 前缀判定走**解码后**的路径：路由也按解码路径匹配，用原始 `req.path()`
-/// 会让 `/api/%61dmin/**` 直达 Handler 而绕过令牌校验。
-pub async fn guard<S: Clone + Send + Sync + 'static>(req: Request, next: Next<'_, S>) -> Response {
-    let decoded = req.uri().decoded_path();
-    if is_under(decoded.as_ref(), "/api/admin") {
-        let ok = req
-            .headers()
-            .get("x-admin-token")
-            .and_then(|v| std::str::from_utf8(v).ok())
-            .is_some_and(|v| ct_eq(v.trim().as_bytes(), b"secret"));
-        if !ok {
-            let id = req
-                .extensions()
-                .get::<RequestIdValue>()
-                .map(|v| v.0.clone())
-                .unwrap_or_default();
-            xorevia::telemetry::log(
-                xorevia::Level::Info,
-                "admin-guard",
-                &format!("拒绝未授权访问 {} (rid={})", req.path(), id),
-            );
-            return AppError::Forbidden("需要管理员令牌".into()).into_response();
-        }
+/// 手写 `Middleware` 而非 `middleware_fn!`：闸门要读 `self.token`（fail-closed
+/// 的令牌状态在实例上，宏版自由函数拿不到 `&self`）。
+impl Middleware<AppState> for AdminGuard {
+    fn handle<'a>(
+        &'a self,
+        req: Request,
+        next: Next<'a, AppState>,
+    ) -> xorevia::context::BoxFuture<'a, Response> {
+        std::boxed::Box::pin(async move {
+            let decoded = req.uri().decoded_path();
+            if is_under(decoded.as_ref(), "/api/admin") {
+                // fail-closed：无令牌配置一律拒绝（审计 M-3）——旧演示值
+                // `secret` 写死在源码里，等于公开口令。
+                let ok = self.token.as_deref().is_some_and(|expected| {
+                    req.headers()
+                        .get("x-admin-token")
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .is_some_and(|v| ct_eq(v.trim().as_bytes(), expected.as_bytes()))
+                });
+                if !ok {
+                    let id = req
+                        .extensions()
+                        .get::<RequestIdValue>()
+                        .map(|v| v.0.clone())
+                        .unwrap_or_default();
+                    xorevia::telemetry::log(
+                        xorevia::Level::Info,
+                        "admin-guard",
+                        &format!("拒绝未授权访问 {} (rid={})", req.path(), id),
+                    );
+                    return AppError::Forbidden("需要管理员令牌".into()).into_response();
+                }
+            }
+            next.run(req).await
+        })
     }
-    next.run(req).await
-}
 
-xorevia::middleware_fn!(AdminGuard, guard);
+    fn name(&self) -> &str {
+        "AdminGuard"
+    }
+}
 
 /// 用户业务 API 的访问闸门：`/api/users` 与 `/api/user` 全组。
 ///
@@ -165,6 +194,16 @@ impl Middleware<AppState> for UserApiGuard {
             } else if !req.peer_ip().is_some_and(|ip| ip.is_loopback()) {
                 return AppError::Forbidden("用户 API 未配置令牌时只允许本机回环地址访问".into())
                     .into_response();
+            } else if !diagnostic_host_allowed(&req) {
+                // 只认回环对端不够：DNS rebinding 让 evil.example 解析到
+                // 127.0.0.1 后，浏览器请求的对端仍是回环，但 Host 是攻击者的
+                // 域，跨站页面可直接读写 /api/users、/api/upload。
+                // 这里只闸 Host：跨站 Origin 由 CORS 策略与可选 Bearer 令牌
+                // 处理，面板/MCP 那种"无 CORS、无令牌"的面才需要额外 Origin 闸。
+                return AppError::Forbidden(
+                    "用户 API 未配置令牌时只接受本机 Host（DNS rebinding 防护）".into(),
+                )
+                .into_response();
             }
             next.run(req).await
         })
@@ -307,14 +346,23 @@ mod tests {
         Request::build(xorevia::Method::Get, path, h, Body::Empty).unwrap()
     }
 
-    /// 通过 `App` + `Dispatcher` 跑完整链路（中间件 -> 路由 -> Handler）
-    async fn run(path: &str, token: Option<&str>) -> Response {
+    /// 通过 `App` + `Dispatcher` 跑完整链路（中间件 -> 路由 -> Handler）。
+    /// `guard` 为 None = 未配置令牌的默认装配（fail-closed）。
+    async fn run_with(
+        guard: Option<Arc<dyn Middleware<AppState>>>,
+        path: &str,
+        token: Option<&str>,
+    ) -> Response {
         let st = AppState::new();
         let app = App::with_state(st.clone())
-            .use_middleware(AdminGuard::new())
+            .use_middleware(guard.unwrap_or_else(AdminGuard::new))
             .get("/api/users", || async { Response::text("users") })
             .get("/api/admin/users", || async { Response::text("admin") });
         Dispatcher::dispatch(&app, req(path, token), st).await
+    }
+
+    async fn run(path: &str, token: Option<&str>) -> Response {
+        run_with(None, path, token).await
     }
 
     #[tokio::test]
@@ -326,13 +374,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allows_with_token() {
-        let resp = run("/api/admin/users", Some("secret")).await;
+    async fn allows_with_injected_token() {
+        let guard = AdminGuard::with_token("injected-token");
+        let resp = run_with(Some(guard), "/api/admin/users", Some("injected-token")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         match resp.body() {
             Body::Fixed(b) => assert_eq!(&b[..], b"admin"),
             _ => panic!("预期固定报体"),
         }
+        // 注入的闸门下，错误令牌仍拒绝
+        assert_eq!(
+            run_with(
+                Some(AdminGuard::with_token("injected-token")),
+                "/api/admin/users",
+                Some("nope")
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// 审计 M-3：无令牌配置时是 **fail-closed**——旧演示值 `secret`（曾写死在
+    /// 源码里）也必须被拒绝，否则"读过源码 = 拿到管理口令"。
+    #[tokio::test]
+    async fn unconfigured_guard_rejects_even_the_old_demo_value() {
+        assert_eq!(
+            run("/api/admin/users", Some("secret")).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            run("/api/admin/users", Some("")).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// 空白令牌是装配错误：必须启动期 panic，不能静默退化成"谁都不放行/谁都放行"。
+    #[test]
+    #[should_panic(expected = "admin token must not be blank")]
+    fn blank_injected_token_is_a_configuration_error() {
+        let _ = AdminGuard::with_token("   ");
     }
 
     #[tokio::test]
@@ -399,12 +480,16 @@ mod tests {
             "/api/%69nfo", // 解码后 = /api/info
             "/api//info",  // 空段归一化
         ] {
-            let decoded =
-                xorevia::http::Request::build(xorevia::Method::Get, p, HeaderMap::new(), Body::Empty)
-                    .unwrap()
-                    .uri()
-                    .decoded_path()
-                    .into_owned();
+            let decoded = xorevia::http::Request::build(
+                xorevia::Method::Get,
+                p,
+                HeaderMap::new(),
+                Body::Empty,
+            )
+            .unwrap()
+            .uri()
+            .decoded_path()
+            .into_owned();
             assert!(is_diagnostic_path(&decoded), "{p} 应判为诊断端点");
         }
         // 关键：探针与业务路由不能误伤
@@ -519,7 +604,8 @@ mod tests {
         configured: Option<&str>,
         presented: Option<&str>,
     ) -> Response {
-        let mut r = Request::build(xorevia::Method::Get, path, HeaderMap::new(), Body::Empty).unwrap();
+        let mut r =
+            Request::build(xorevia::Method::Get, path, HeaderMap::new(), Body::Empty).unwrap();
         if let Some(addr) = peer {
             r.set_remote_addr(addr.parse().unwrap());
         }
@@ -559,6 +645,51 @@ mod tests {
             StatusCode::NOT_FOUND,
             "用户守卫不能误伤其他路径"
         );
+    }
+
+    /// 无令牌模式下，回环对端不再是免检通行证：被重绑到 127.0.0.1 的
+    /// 外部域名（Host/Origin 非本地）必须 403，本机浏览器正常请求放行。
+    #[tokio::test]
+    async fn user_api_rejects_dns_rebinding_from_loopback() {
+        let app_req = |host: &str, origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert("host", host);
+            if let Some(o) = origin {
+                h.insert("origin", o);
+            }
+            let mut r =
+                Request::build(xorevia::Method::Get, "/api/users", h, Body::Empty).unwrap();
+            r.set_remote_addr("127.0.0.1:5000".parse().unwrap());
+            r
+        };
+        for (host, origin) in [
+            ("evil.example:8080", Some("http://evil.example:8080")),
+            ("evil.example:8080", None),
+            ("xorevia.example:8080", None),
+        ] {
+            let st = AppState::new();
+            let app = App::with_state(st.clone())
+                .use_middleware(UserApiGuard::new(None))
+                .get("/api/users", || async { Response::text("users") });
+            let resp = Dispatcher::dispatch(&app, app_req(host, origin), st).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "重绑/跨站 Host={host} Origin={origin:?} 必须拒绝"
+            );
+        }
+        for (host, origin) in [
+            ("localhost:8080", None),
+            ("127.0.0.1:8080", Some("http://127.0.0.1:8080")),
+            ("[::1]:8080", Some("http://[::1]:8080")),
+        ] {
+            let st = AppState::new();
+            let app = App::with_state(st.clone())
+                .use_middleware(UserApiGuard::new(None))
+                .get("/api/users", || async { Response::text("users") });
+            let resp = Dispatcher::dispatch(&app, app_req(host, origin), st).await;
+            assert_eq!(resp.status(), StatusCode::OK, "本地 Host={host} 应放行");
+        }
     }
 
     #[tokio::test]

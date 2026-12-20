@@ -140,7 +140,7 @@ impl Site {
 /// 站点仓库（进程内单例）。
 ///
 /// 与 `AppState` 的关系：站点配置是**面板级**的，不属于某个业务请求的状态，
-/// 所以放进程级单例而不是 `AppState`。这也让"三个发行版都能管站点"成立
+/// 所以放进程级单例而不是 `AppState`。这也让"两个发行版都能管站点"成立
 /// （`/api/panel/sites` 在共享层，独立版与内嵌版同样能读到）。
 fn store() -> &'static Arc<Mutex<HashMap<String, Site>>> {
     // 站点仓库本身就是 `Arc`：`shared()` 必须能交出**同一把锁**的句柄，
@@ -184,9 +184,39 @@ pub async fn get_one(RawRequest(req): RawRequest) -> Result<Json<serde_json::Val
 }
 
 /// `POST /api/panel/sites` —— 新建站点（JSON body = Site）。
-pub async fn create(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
-    let mut site: Site = serde_json::from_slice(&body)
+///
+/// 审计 L-m：站点配置决定对外暴露什么服务，成功与失败都记一行
+/// （detail 取自解析出的站点本身——失败时也不丢名字）。
+pub async fn create(
+    Payload(body): Payload,
+    RawRequest(req): RawRequest,
+) -> Result<Json<serde_json::Value>> {
+    let site: Site = serde_json::from_slice(&body)
         .map_err(|e| AppError::BadRequest(format!("站点配置不合法: {e}")))?;
+    let detail = create_audit_detail(&site);
+    let outcome = create_target(site);
+    crate::audit::record(&req, "sites.create", &detail, &outcome);
+    outcome
+}
+
+/// 新建站点的审计明细。
+///
+/// 校验失败的站点名同样会进入审计，因此必须在 `validate()` 之前净化；
+/// 否则含换行/空格的非法名称仍可伪造额外字段或日志行（C-236 的 create 分支）。
+fn create_audit_detail(site: &Site) -> String {
+    format!(
+        "name={} listen={} kind={}",
+        crate::audit::safe_field(&site.name),
+        site.listen,
+        match site.kind {
+            SiteKind::Static => "static",
+            SiteKind::Proxy => "proxy",
+        },
+    )
+}
+
+/// 实际的建站路径（自校验 → 时间戳 → 查重 → 落库）。
+fn create_target(mut site: Site) -> Result<Json<serde_json::Value>> {
     site.validate()?;
     site.created_ms = now_ms();
     let mut m = store()
@@ -200,12 +230,26 @@ pub async fn create(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
 }
 
 /// `DELETE /api/panel/sites/{name}` —— 删除站点。
+///
+/// 审计 L-m：删除站点是配置级不可逆操作，成功与失败（不存在）都记一行。
 pub async fn remove(RawRequest(req): RawRequest) -> Result<Json<serde_json::Value>> {
     let name = req.params().get("name").unwrap_or("").to_string();
+    let outcome = remove_target(&name);
+    crate::audit::record(
+        &req,
+        "sites.remove",
+        &format!("name={}", crate::audit::safe_field(&name)),
+        &outcome,
+    );
+    outcome
+}
+
+/// 实际的删站路径。
+fn remove_target(name: &str) -> Result<Json<serde_json::Value>> {
     let removed = store()
         .lock()
         .map_err(|_| AppError::Internal("站点仓库锁被污染".into()))?
-        .remove(&name);
+        .remove(name);
     match removed {
         Some(_) => Ok(Json(json!({ "ok": true }))),
         None => Err(AppError::NotFoundMsg(format!("站点不存在: {name}"))),
@@ -216,13 +260,28 @@ pub async fn remove(RawRequest(req): RawRequest) -> Result<Json<serde_json::Valu
 ///
 /// 只翻 `enabled` 字段。**不会**真的起停任何东西 —— 面板明确区分
 /// "配置态"与"运行态"：没有热更新能力时，把两者混同就是在 UI 上撒谎。
+///
+/// 审计 L-m：启停改变"下一轮装配是否带上它"，记下翻转后的状态。
 pub async fn toggle(RawRequest(req): RawRequest) -> Result<Json<serde_json::Value>> {
     let name = req.params().get("name").unwrap_or("").to_string();
+    let outcome = toggle_target(&name);
+    // 成功才拿得到翻转后的状态；失败（站点不存在/锁中毒）detail 只有名字
+    let safe_name = crate::audit::safe_field(&name);
+    let detail = match &outcome {
+        Ok(j) => format!("name={safe_name} enabled={}", j.0["enabled"]),
+        Err(_) => format!("name={safe_name}"),
+    };
+    crate::audit::record(&req, "sites.toggle", &detail, &outcome);
+    outcome
+}
+
+/// 实际的启停路径。
+fn toggle_target(name: &str) -> Result<Json<serde_json::Value>> {
     let mut m = store()
         .lock()
         .map_err(|_| AppError::Internal("站点仓库锁被污染".into()))?;
     let site = m
-        .get_mut(&name)
+        .get_mut(name)
         .ok_or_else(|| AppError::NotFoundMsg(format!("站点不存在: {name}")))?;
     site.enabled = !site.enabled;
     let now = site.enabled;
@@ -255,4 +314,30 @@ pub fn snapshot() -> Vec<Site> {
 /// 永远为空，且写入它的人会以为配置已经生效（C-32）。
 pub fn shared() -> Arc<Mutex<HashMap<String, Site>>> {
     store().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_audit_detail_sanitizes_invalid_name_before_validation() {
+        let site = Site {
+            name: "bad\nname result=ok detail=forged".into(),
+            domains: Vec::new(),
+            listen: 80,
+            kind: SiteKind::Proxy,
+            root: None,
+            upstream: Some("http://127.0.0.1:8081".into()),
+            enabled: true,
+            created_ms: 0,
+        };
+        let detail = create_audit_detail(&site);
+        assert!(!detail.contains('\n'), "{detail}");
+        assert!(!detail.contains("result=ok"), "{detail}");
+        assert!(
+            detail.starts_with("name=bad_name_result_ok_detail_forged "),
+            "{detail}"
+        );
+    }
 }

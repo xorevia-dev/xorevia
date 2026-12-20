@@ -19,7 +19,7 @@ use xorevia_core::context::BoxFuture;
 use xorevia_core::http::{Request, Response};
 use tokio::sync::Notify;
 
-use crate::Dispatcher;
+use crate::{Dispatcher, ServerConfig};
 
 #[cfg(feature = "tls")]
 use std::path::{Path, PathBuf};
@@ -79,6 +79,49 @@ impl<D: Dispatcher> Dispatcher for Reloadable<D> {
     }
 }
 
+/// 可原子替换的 `ServerConfig` 槽位（配置热重载的落点）。
+///
+/// 与 [`Reloadable<D>`] 同构：accept 循环每接受一条连接读一次快照，替换发生在
+/// 取快照之后不会把同一条连接劈成两半。连接层 (`conn::serve`) 本身就按
+/// `&ServerConfig` 驱动，因此换槽即让**下一条连接**用上新配置；已在途的连接
+/// 继续用旧快照跑完（与 nginx "老 worker 排空" 同语义）。
+///
+/// 计数用途：reload 成功后 `swaps` 加一，观测/`--check` 之外的诊断可读。
+pub struct ConfigSlot {
+    current: RwLock<Arc<ServerConfig>>,
+    swaps: std::sync::atomic::AtomicU64,
+}
+
+impl ConfigSlot {
+    pub fn new(initial: ServerConfig) -> Arc<ConfigSlot> {
+        Arc::new(ConfigSlot {
+            current: RwLock::new(Arc::new(initial)),
+            swaps: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// 当前生效的配置快照（每连接 accept 时读一次）。
+    pub fn current(&self) -> Arc<ServerConfig> {
+        self.current
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 换上新配置。调用方**必须先完成校验**（语义 / feature / 装配），
+    /// 这里不校验、不回滚——坏配置会在 reload 回调里被挡在替换之前。
+    pub fn replace(&self, next: ServerConfig) {
+        *self.current.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+        self.swaps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 已成功替换的次数。
+    pub fn swaps(&self) -> u64 {
+        self.swaps.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// 本平台是否支持 **OS 级** `SIGHUP`（Windows 没有这个信号）。
 ///
 /// 注意：这个常量只回答"有没有信号"，**不等于** reload 能否用。Windows 靠下面的
@@ -127,6 +170,31 @@ pub fn trigger_reload() {
     ReloadHub::global().trigger_reload();
 }
 
+/// 执行一次外部配置回调，并把意外 panic 限制在本次通知内。
+///
+/// 装配层仍有少量“配置错误 → panic”的历史路径；若让 panic 穿出回调，唯一的
+/// reload 任务会终止，旧应用虽继续服务，后续 SIGHUP / `-s reload` 却全部失效。
+/// 这里必须捕获后继续等待下一次通知；启动路径不经过这里，仍然快速失败。
+fn run_reload_callback<F>(reload: &mut F)
+where
+    F: FnMut(),
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut *reload));
+    if let Err(payload) = result {
+        let reason = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("未知 panic");
+        xorevia_telemetry::error(
+            "reload",
+            &format!(
+                "本次重载回调发生 panic，已中止该次回调并继续监听后续重载（提交前失败时旧应用继续服务）: {reason}"
+            ),
+        );
+    }
+}
+
 /// 注册 reload 回调：Unix 同时监听 SIGHUP 与进程级 hub；Windows 只监听 hub。
 ///
 /// 两个平台都返回 `Some`——hub 让 `-s reload` 不再依赖 OS 信号。每来一次通知就
@@ -151,9 +219,9 @@ where
                     if got.is_none() {
                         break 'wait;
                     }
-                    reload();
+                    run_reload_callback(&mut reload);
                 }
-                _ = notified.as_mut() => reload(),
+                _ = notified.as_mut() => run_reload_callback(&mut reload),
             }
         }
     }))
@@ -173,7 +241,7 @@ where
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
             notified.await;
-            reload();
+            run_reload_callback(&mut reload);
         }
     }))
 }
@@ -299,6 +367,47 @@ mod tests {
         // hub 让 Windows 也有 reload 入口：spawn_sighup 不再返回 None。
         let h = spawn_sighup(|| {}).expect("全平台都应返回 Some");
         h.abort();
+    }
+
+    #[test]
+    fn callback_panic_does_not_escape_or_stop_later_reloads() {
+        let mut calls = 0;
+        let mut reload = || {
+            calls += 1;
+            if calls == 1 {
+                panic!("模拟一次坏配置装配");
+            }
+        };
+        run_reload_callback(&mut reload);
+        run_reload_callback(&mut reload);
+        assert_eq!(calls, 2, "第一次 panic 后必须仍能处理下一次通知");
+    }
+
+    #[test]
+    fn config_slot_snapshot_is_stable_after_replace() {
+        let first = ServerConfig {
+            server_name: Some("v1".into()),
+            ..ServerConfig::default()
+        };
+        let slot = ConfigSlot::new(first);
+
+        let before = slot.current();
+        assert_eq!(before.server_name.as_deref(), Some("v1"));
+
+        let next = ServerConfig {
+            server_name: Some("v2".into()),
+            max_body_bytes: 12345,
+            ..ServerConfig::default()
+        };
+        slot.replace(next);
+
+        assert_eq!(slot.swaps(), 1);
+        // 替换前取到的快照仍是旧值：在途连接用它跑完（nginx 老 worker 排空语义）
+        assert_eq!(before.server_name.as_deref(), Some("v1"));
+        // 新连接取当前快照，看到新值
+        let after = slot.current();
+        assert_eq!(after.server_name.as_deref(), Some("v2"));
+        assert_eq!(after.max_body_bytes, 12345);
     }
 
     #[tokio::test]

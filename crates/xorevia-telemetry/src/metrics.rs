@@ -72,43 +72,70 @@ const REJECTED_FAMILY: &str = "xorevia_rejected_connections_total";
 const RATE_LIMITED_FAMILY: &str = "xorevia_rate_limited_total";
 const UPGRADES_FAMILY: &str = "xorevia_upgrades_total";
 
-static TOTAL: AtomicU64 = AtomicU64::new(0);
-static ERRORS_4XX: AtomicU64 = AtomicU64::new(0);
-static ERRORS_5XX: AtomicU64 = AtomicU64::new(0);
-static BY_CLASS: [AtomicU64; 6] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
+/// 每请求递增的计数器按缓存行对齐，避免多个 worker 线程在同一 64B 行上互相
+/// 弹失效（`fetch_add` 本身是原子的，但相邻计数器会共享缓存行形成伪共享）。
+/// 约 1.4 KiB 静态填充换来高并发下稳定的计数路径；值与 Ordering 完全不变。
+#[repr(align(64))]
+struct Padded(AtomicU64);
+
+impl Padded {
+    const fn new() -> Padded {
+        Padded(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn set(&self, n: u64) {
+        self.0.store(n, Ordering::Relaxed);
+    }
+}
+
+static TOTAL: Padded = Padded::new();
+static ERRORS_4XX: Padded = Padded::new();
+static ERRORS_5XX: Padded = Padded::new();
+static BY_CLASS: [Padded; 6] = [
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
 ];
-static LATENCY_BUCKETS: [AtomicU64; BUCKET_COUNT] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
+static LATENCY_BUCKETS: [Padded; BUCKET_COUNT] = [
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
+    Padded::new(),
 ];
-static LATENCY_SUM_US: AtomicU64 = AtomicU64::new(0);
-static BYTES_IN: AtomicU64 = AtomicU64::new(0);
-static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
-static STATIC_HITS: AtomicU64 = AtomicU64::new(0);
-static STATIC_MEMORY_HITS: AtomicU64 = AtomicU64::new(0);
-static NOT_MODIFIED: AtomicU64 = AtomicU64::new(0);
-static REJECTED_CONNS: AtomicU64 = AtomicU64::new(0);
-static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
-static UPGRADES: AtomicU64 = AtomicU64::new(0);
+static LATENCY_SUM_US: Padded = Padded::new();
+static BYTES_IN: Padded = Padded::new();
+static BYTES_OUT: Padded = Padded::new();
+static STATIC_HITS: Padded = Padded::new();
+static STATIC_MEMORY_HITS: Padded = Padded::new();
+static NOT_MODIFIED: Padded = Padded::new();
+static REJECTED_CONNS: Padded = Padded::new();
+static RATE_LIMITED: Padded = Padded::new();
+static UPGRADES: Padded = Padded::new();
 
 /// 记录一个已完成的请求（`latency_us` 为端到端处理耗时）。
 pub fn record(resp: &Response, latency_us: u64) {
@@ -125,53 +152,53 @@ pub fn record(resp: &Response, latency_us: u64) {
 /// `TOTAL`（观测数）与 `LATENCY_SUM_US`（耗时累加）在这里与分桶**同批**更新：
 /// 直方图的 `_count`/`_sum` 两条序列直接取这两个真实计数器，不做任何推算。
 pub fn record_status(status: StatusCode, latency_us: u64, bytes_in: u64, bytes_out: u64) {
-    TOTAL.fetch_add(1, Ordering::Relaxed);
-    BY_CLASS[(status.class() as usize).min(5)].fetch_add(1, Ordering::Relaxed);
+    TOTAL.add(1);
+    BY_CLASS[(status.class() as usize).min(5)].add(1);
     if status.is_client_error() {
-        ERRORS_4XX.fetch_add(1, Ordering::Relaxed);
+        ERRORS_4XX.add(1);
     } else if status.is_server_error() {
-        ERRORS_5XX.fetch_add(1, Ordering::Relaxed);
+        ERRORS_5XX.add(1);
     }
-    LATENCY_SUM_US.fetch_add(latency_us, Ordering::Relaxed);
+    LATENCY_SUM_US.add(latency_us);
     let idx = match LATENCY_BOUNDS_US.binary_search(&latency_us) {
         Ok(i) => i,
         Err(insert) => insert,
     };
-    LATENCY_BUCKETS[idx.min(BUCKET_COUNT - 1)].fetch_add(1, Ordering::Relaxed);
+    LATENCY_BUCKETS[idx.min(BUCKET_COUNT - 1)].add(1);
     if bytes_in > 0 {
-        BYTES_IN.fetch_add(bytes_in, Ordering::Relaxed);
+        BYTES_IN.add(bytes_in);
     }
     if bytes_out > 0 {
-        BYTES_OUT.fetch_add(bytes_out, Ordering::Relaxed);
+        BYTES_OUT.add(bytes_out);
     }
 }
 
 /// 静态资源命中（`in_memory` 表示命中内存缓存，未读盘）。
 pub fn note_static_hit(in_memory: bool) {
-    STATIC_HITS.fetch_add(1, Ordering::Relaxed);
+    STATIC_HITS.add(1);
     if in_memory {
-        STATIC_MEMORY_HITS.fetch_add(1, Ordering::Relaxed);
+        STATIC_MEMORY_HITS.add(1);
     }
 }
 
 /// 304 Not Modified 命中。
 pub fn note_not_modified() {
-    NOT_MODIFIED.fetch_add(1, Ordering::Relaxed);
+    NOT_MODIFIED.add(1);
 }
 
 /// 连接被预算拒绝。
 pub fn note_rejected_connection() {
-    REJECTED_CONNS.fetch_add(1, Ordering::Relaxed);
+    REJECTED_CONNS.add(1);
 }
 
 /// 限流拦截。
 pub fn note_rate_limited() {
-    RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+    RATE_LIMITED.add(1);
 }
 
 /// 协议升级成功。
 pub fn note_upgrade() {
-    UPGRADES.fetch_add(1, Ordering::Relaxed);
+    UPGRADES.add(1);
 }
 
 /// 指标快照。
@@ -204,24 +231,24 @@ pub struct Snapshot {
 /// 抓取当前快照。
 pub fn snapshot() -> Snapshot {
     Snapshot {
-        total: TOTAL.load(Ordering::Relaxed),
-        class_1xx: BY_CLASS[1].load(Ordering::Relaxed),
-        class_2xx: BY_CLASS[2].load(Ordering::Relaxed),
-        class_3xx: BY_CLASS[3].load(Ordering::Relaxed),
-        class_4xx: BY_CLASS[4].load(Ordering::Relaxed),
-        class_5xx: BY_CLASS[5].load(Ordering::Relaxed),
-        errors_4xx: ERRORS_4XX.load(Ordering::Relaxed),
-        errors_5xx: ERRORS_5XX.load(Ordering::Relaxed),
-        latency_sum_us: LATENCY_SUM_US.load(Ordering::Relaxed),
-        buckets: std::array::from_fn(|i| LATENCY_BUCKETS[i].load(Ordering::Relaxed)),
-        bytes_in: BYTES_IN.load(Ordering::Relaxed),
-        bytes_out: BYTES_OUT.load(Ordering::Relaxed),
-        static_hits: STATIC_HITS.load(Ordering::Relaxed),
-        static_memory_hits: STATIC_MEMORY_HITS.load(Ordering::Relaxed),
-        not_modified: NOT_MODIFIED.load(Ordering::Relaxed),
-        rejected_connections: REJECTED_CONNS.load(Ordering::Relaxed),
-        rate_limited: RATE_LIMITED.load(Ordering::Relaxed),
-        upgrades: UPGRADES.load(Ordering::Relaxed),
+        total: TOTAL.get(),
+        class_1xx: BY_CLASS[1].get(),
+        class_2xx: BY_CLASS[2].get(),
+        class_3xx: BY_CLASS[3].get(),
+        class_4xx: BY_CLASS[4].get(),
+        class_5xx: BY_CLASS[5].get(),
+        errors_4xx: ERRORS_4XX.get(),
+        errors_5xx: ERRORS_5XX.get(),
+        latency_sum_us: LATENCY_SUM_US.get(),
+        buckets: std::array::from_fn(|i| LATENCY_BUCKETS[i].get()),
+        bytes_in: BYTES_IN.get(),
+        bytes_out: BYTES_OUT.get(),
+        static_hits: STATIC_HITS.get(),
+        static_memory_hits: STATIC_MEMORY_HITS.get(),
+        not_modified: NOT_MODIFIED.get(),
+        rejected_connections: REJECTED_CONNS.get(),
+        rate_limited: RATE_LIMITED.get(),
+        upgrades: UPGRADES.get(),
     }
 }
 
@@ -467,24 +494,24 @@ pub fn render_json(uptime_ms: u128, active_conns: u64, in_flight: u64) -> serde_
 
 /// 复位全部指标（压测分段统计、单测隔离用）。
 pub fn reset() {
-    TOTAL.store(0, Ordering::Relaxed);
-    ERRORS_4XX.store(0, Ordering::Relaxed);
-    ERRORS_5XX.store(0, Ordering::Relaxed);
+    TOTAL.set(0);
+    ERRORS_4XX.set(0);
+    ERRORS_5XX.set(0);
     for b in BY_CLASS.iter() {
-        b.store(0, Ordering::Relaxed);
+        b.set(0);
     }
     for b in LATENCY_BUCKETS.iter() {
-        b.store(0, Ordering::Relaxed);
+        b.set(0);
     }
-    LATENCY_SUM_US.store(0, Ordering::Relaxed);
-    BYTES_IN.store(0, Ordering::Relaxed);
-    BYTES_OUT.store(0, Ordering::Relaxed);
-    STATIC_HITS.store(0, Ordering::Relaxed);
-    STATIC_MEMORY_HITS.store(0, Ordering::Relaxed);
-    NOT_MODIFIED.store(0, Ordering::Relaxed);
-    REJECTED_CONNS.store(0, Ordering::Relaxed);
-    RATE_LIMITED.store(0, Ordering::Relaxed);
-    UPGRADES.store(0, Ordering::Relaxed);
+    LATENCY_SUM_US.set(0);
+    BYTES_IN.set(0);
+    BYTES_OUT.set(0);
+    STATIC_HITS.set(0);
+    STATIC_MEMORY_HITS.set(0);
+    NOT_MODIFIED.set(0);
+    REJECTED_CONNS.set(0);
+    RATE_LIMITED.set(0);
+    UPGRADES.set(0);
 }
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -505,6 +532,16 @@ mod tests {
 
     fn resp(status: StatusCode) -> Response {
         (status, "body-body-body").into_response()
+    }
+
+    #[test]
+    fn hot_counters_are_cache_line_aligned() {
+        // 伪共享修复的结构性断言：每个计数器的地址都必须落在独立缓存行上。
+        assert_eq!(std::mem::align_of::<Padded>(), 64);
+        assert_eq!(std::mem::size_of::<Padded>(), 64);
+        let base = &TOTAL as *const Padded as usize;
+        let class = &BY_CLASS[1] as *const Padded as usize;
+        assert_ne!(base / 64, class / 64);
     }
 
     /// 按出现顺序抽出文本里的延迟直方图 `_bucket` 样本。

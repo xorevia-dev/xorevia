@@ -24,7 +24,14 @@ impl Uri {
     /// 解析请求目标字节。非法字符（控制字符、空格）返回 `None`。
     pub fn parse(raw: Bytes) -> Option<Uri> {
         let bytes = raw.as_ref();
-        if bytes.is_empty() || bytes.iter().any(|b| *b <= b' ' || *b == 0x7f) {
+        // 请求目标必须是合法 UTF-8：下游多处把 path/query 当 `&str` 用
+        // （`path()` / `query()` 失败时退回 "/"/空串），若允许非法字节，
+        // 两个不同的请求会在缓存键、日志与自述接口里折叠成同一个值。
+        // 与 NUL / 控制字节一样在解析期拒绝，而不是让消费方各自猜。
+        if bytes.is_empty()
+            || bytes.iter().any(|b| *b <= b' ' || *b == 0x7f)
+            || std::str::from_utf8(bytes).is_err()
+        {
             return None;
         }
         if bytes == b"*" {
@@ -39,14 +46,25 @@ impl Uri {
 
         let mut rest_start = 0usize;
         let mut scheme = None;
-        // scheme = ":" path-abempty
-        if let Some(pos) = find_subsequence(bytes, b"://") {
-            let s = &bytes[..pos];
-            if !is_valid_scheme(s) {
-                return None;
+        // scheme 只能出现在目标开头（`scheme "://" authority path`）。
+        // 旧实现在整个目标里搜 "://"，于是 `/search?next=https://x` 被当成
+        // 绝对形式、scheme 段 `/search?next=https` 非法 → 合法查询串 400。
+        // 这里只看第一段：遇到 '/' '?' '#' 就说明已经不是 scheme 了。
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+            let colon = bytes
+                .iter()
+                .position(|b| matches!(*b, b':' | b'/' | b'?' | b'#'))
+                .unwrap_or(bytes.len());
+            if bytes.get(colon) == Some(&b':')
+                && bytes.get(colon + 1..colon + 3) == Some(b"//")
+            {
+                let s = &bytes[..colon];
+                if !is_valid_scheme(s) {
+                    return None;
+                }
+                scheme = Some(raw.slice(0..colon));
+                rest_start = colon + 3;
             }
-            scheme = Some(raw.slice(0..pos));
-            rest_start = pos + 3;
         }
 
         let mut authority = None;
@@ -181,10 +199,18 @@ impl Uri {
 
     /// `path?query` 形式（重定向 Location 拼装用）。
     pub fn path_and_query(&self) -> String {
-        match self.query.as_ref() {
-            Some(q) => format!("{}?{}", self.path(), utf8_or_empty(q)),
-            None => self.path().to_string(),
-        }
+        let path = self.path();
+        let Some(q) = self.query.as_ref() else {
+            return path.to_string();
+        };
+        let query = utf8_or_empty(q);
+        // 重定向与缓存键都会高频调用；按精确总长一次分配，避免 `format!`
+        // 为参数格式化和容量估算付出的额外分支。
+        let mut out = String::with_capacity(path.len() + 1 + query.len());
+        out.push_str(path);
+        out.push('?');
+        out.push_str(query);
+        out
     }
 
     /// 完整重建串。
@@ -246,10 +272,6 @@ fn is_valid_scheme(s: &[u8]) -> bool {
         && rest
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'-' || *b == b'.')
-}
-
-fn find_subsequence(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// query string 的键值对惰性迭代器。
@@ -355,6 +377,9 @@ mod tests {
         assert_eq!(u.scheme(), None);
         assert_eq!(u.authority_str(), None);
         assert!(!u.is_star());
+        assert_eq!(u.path_and_query(), "/api/user/42?page=2&limit=10");
+        assert_eq!(p("/no-query").path_and_query(), "/no-query");
+        assert_eq!(p("/empty-query?").path_and_query(), "/empty-query?");
     }
 
     #[test]
@@ -363,6 +388,24 @@ mod tests {
         let u = p("example.com:443");
         assert_eq!(u.path(), "example.com:443");
         assert_eq!(u.path_and_query(), "example.com:443");
+    }
+
+    #[test]
+    fn scheme_is_only_recognized_at_the_start() {
+        // 查询串里带 URL 是正常写法；不能因为其中出现 "://" 就把整条
+        // 目标当成 absolute-form（旧实现会让这类请求一律 400）。
+        let u = p("/search?next=https://example.com/callback");
+        assert_eq!(u.scheme(), None);
+        assert_eq!(u.path(), "/search");
+        assert_eq!(u.query(), Some("next=https://example.com/callback"));
+        let u = p("/?a=1&b=http://x");
+        assert_eq!(u.scheme(), None);
+        assert_eq!(u.path(), "/");
+        assert_eq!(u.path_and_query(), "/?a=1&b=http://x");
+        // 真正的绝对形式不受影响
+        let u = p("https://example.com/a?next=http://x");
+        assert_eq!(u.scheme(), Some("https"));
+        assert_eq!(u.path(), "/a");
     }
 
     #[test]
@@ -401,6 +444,10 @@ mod tests {
         assert!(Uri::parse(Bytes::from_static(b"/a b")).is_none()); // 含空格
         assert!(Uri::parse(Bytes::from_static(b"/a\t")).is_none()); // 含制表符
         assert!(Uri::parse(Bytes::from_static(b"http://")).is_none()); // 空 authority
+        // 非法 UTF-8 目标必须整条拒绝：否则 path()/query() 的兜底值会让
+        // 代理缓存键与日志把不同请求折叠成同一个（缓存投毒面）。
+        assert!(Uri::parse(Bytes::from_static(b"/\xff")).is_none());
+        assert!(Uri::parse(Bytes::from_static(b"/a?q=\xff")).is_none());
         // absolute-form 无路径时归一为 "/"
         let u = Uri::parse(Bytes::from_static(b"http://x")).unwrap();
         assert_eq!(u.path(), "/");

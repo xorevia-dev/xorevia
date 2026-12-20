@@ -27,7 +27,7 @@
 //!   (不看 `X-Forwarded-For`,按**解码路径判前缀**——口径与路由树完全一致:按段、
 //!   滤空段,字面前缀会被 `/api//panel/**` 绕过,见 13 C-55;拿不到对端一律拒绝)。
 //!   回环之外**还要**有有效的登录会话(2026-11-28 取代装配期 Bearer 令牌):
-//!   [`auth`] 负责"首次打开初始化管理员 + 口令登录 + HttpOnly 会话 Cookie",
+//!   [`auth`] 负责"一次性初始化凭证 + 首次管理员创建 + 口令登录 + HttpOnly 会话 Cookie",
 //!   账号与会话存在 SQLite 里;`/api/panel/auth/**` 自身免会话(那是唯一的入口)。
 //!   **不要**经同机反向代理对公网开放;`proxy_protocol = true` 的监听会把 PROXY
 //!   头声明的地址当成直连对端,与面板互斥。
@@ -39,6 +39,7 @@
 //! nginx 没有对应模块(它是 Xorevia 超出 nginx OSS 的能力之一,见 14 卷 §7);
 //! 能力面与管理语义见 `agent/15`(权威卷)。
 
+mod audit;
 pub mod auth;
 pub mod files;
 pub mod guard;

@@ -304,12 +304,15 @@ impl<S: Clone + Send + Sync + 'static> Endpoint<S> for Router<S> {
                         method_not_allowed(&allow)
                     }
                 }
-                Dispatch::NoMatch => AppError::NotFoundMsg(format!(
-                    "未匹配路由：{} {}",
-                    method,
-                    req.uri().path_and_query()
-                ))
-                .into_response(),
+                Dispatch::NoMatch => {
+                    // 与门面派发器同口径：动态消息也走语言包模板，不写死中文。
+                    let path = req.uri().path_and_query();
+                    AppError::NotFoundMsg(xorevia_core::i18n::translate_with(
+                        "error.route_not_found",
+                        &[("method", method.as_str()), ("path", &path)],
+                    ))
+                    .into_response()
+                }
             }
         })
     }

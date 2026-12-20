@@ -268,11 +268,24 @@ impl HeaderName {
     fn is_known(&self, k: KnownHeader) -> bool {
         match self {
             HeaderName::Known(x) => *x == k,
-            // 自定义名需字符串比较（少见：客户端用非注册写法）
+            // 自定义名需字符串比较（少见：调用方直接构造 Custom 或非注册写法）
             HeaderName::Custom(b) => {
                 b.len() == k.as_str().len()
                     && ascii_eq_ignore_case(b.as_ref(), k.as_str().as_bytes())
             }
+        }
+    }
+
+    /// 该名称对应的已知槽位。
+    ///
+    /// `Custom` 是公开变体，不能假设调用方一定经过 `from_raw`；直接构造
+    /// `Custom("Host")` 与 `Known(Host)` 在协议上必须等价。未知自定义头
+    /// 仍返回 `None`，不进入 52 项槽位表。
+    #[inline]
+    fn known(&self) -> Option<KnownHeader> {
+        match self {
+            HeaderName::Known(k) => Some(*k),
+            HeaderName::Custom(raw) => known_from_bytes(raw.as_ref()),
         }
     }
 
@@ -439,10 +452,7 @@ impl HeaderLookup for &HeaderName {
     }
 
     fn known_slot(&self) -> Option<usize> {
-        match **self {
-            HeaderName::Known(k) => Some(k as usize),
-            HeaderName::Custom(_) => None,
-        }
+        (**self).known().map(|k| k as usize)
     }
 }
 
@@ -452,10 +462,7 @@ impl HeaderLookup for HeaderName {
     }
 
     fn known_slot(&self) -> Option<usize> {
-        match *self {
-            HeaderName::Known(k) => Some(k as usize),
-            HeaderName::Custom(_) => None,
-        }
+        self.known().map(|k| k as usize)
     }
 }
 
@@ -482,7 +489,12 @@ pub struct HeaderMap {
     /// 只在纯追加路径增量维护；任何会让下标漂移的操作（`insert` / `remove` / `retain`）
     /// 之后整表重建。查找命中后仍会用 `matches` 复核，槽位过期只会退化为扫描，不会读错值。
     first: [u16; KNOWN_COUNT],
+    /// 已知头是否不能使用“槽位唯一值”快路径：存在多个同名条目，或首个
+    /// 同名条目超出 `u16` 索引范围；位序与 `first` 相同。
+    slow: u64,
 }
+
+const _: () = assert!(KNOWN_COUNT <= u64::BITS as usize);
 
 impl Default for HeaderMap {
     fn default() -> HeaderMap {
@@ -495,6 +507,7 @@ impl HeaderMap {
         HeaderMap {
             entries: Vec::new(),
             first: [NO_SLOT; KNOWN_COUNT],
+            slow: 0,
         }
     }
 
@@ -502,18 +515,23 @@ impl HeaderMap {
         HeaderMap {
             entries: Vec::with_capacity(n),
             first: [NO_SLOT; KNOWN_COUNT],
+            slow: 0,
         }
     }
 
     /// 追加一个条目后登记槽位（仅首个同名条目占位）。
     #[inline]
     fn note_slot(&mut self, known: Option<KnownHeader>, at: usize) {
-        if let Some(k) = known
-            && at < NO_SLOT as usize
-        {
+        if let Some(k) = known {
             let idx = k as usize;
-            if idx < KNOWN_COUNT && self.first[idx] == NO_SLOT {
-                self.first[idx] = at as u16;
+            if idx < KNOWN_COUNT {
+                if self.first[idx] == NO_SLOT && at < NO_SLOT as usize {
+                    self.first[idx] = at as u16;
+                } else {
+                    // 超出索引范围时无法证明它是唯一同名项，保守标记为多值，
+                    // 强制 insert 走全表清理，不能只替换槽位指向的那一条。
+                    self.slow |= 1u64 << idx;
+                }
             }
         }
     }
@@ -523,18 +541,28 @@ impl HeaderMap {
         for s in self.first.iter_mut() {
             *s = NO_SLOT;
         }
+        self.slow = 0;
         // 直接写 `self.first` 字段：与只读的 `self.entries` 是不相交借用，
         // 改成调用 `note_slot` 反而会因 &mut self 冲突编译不过。
         for (i, (n, _)) in self.entries.iter().enumerate() {
-            let HeaderName::Known(k) = n else { continue };
-            let idx = *k as usize;
-            if i < NO_SLOT as usize && idx < KNOWN_COUNT && self.first[idx] == NO_SLOT {
-                self.first[idx] = i as u16;
+            let Some(k) = n.known() else { continue };
+            let idx = k as usize;
+            if idx < KNOWN_COUNT {
+                if self.first[idx] == NO_SLOT && i < NO_SLOT as usize {
+                    self.first[idx] = i as u16;
+                } else {
+                    self.slow |= 1u64 << idx;
+                }
             }
         }
     }
 
     /// 定位首个匹配条目的下标：已知头部走槽位，未命中再线性扫描。
+    ///
+    /// 空槽可以直接判无：`note_slot` / `rebuild_slots` 会把任何等价于注册名
+    /// 的条目（包括调用方直接构造的 `Custom`）登记到同一槽位，因此空槽确实
+    /// 表示不存在。每请求有大量"查一个不存在的头"（`Range` / `If-None-Match` /
+    /// `TransferEncoding` / `Connection` …），这里省掉整表线性扫描。
     fn lookup(&self, name: &impl HeaderLookup) -> Option<usize> {
         if let Some(slot) = name.known_slot()
             && slot < KNOWN_COUNT
@@ -545,7 +573,11 @@ impl HeaderMap {
                 if i < self.entries.len() && name.matches(&self.entries[i].0) {
                     return Some(i);
                 }
+            } else if self.slow & (1u64 << slot) == 0 {
+                return None;
             }
+            // 槽位为空但带 slow 位：首个同名条目超出 u16 索引范围，
+            // 不能凭空槽判无，退回线性扫描。
         }
         self.entries.iter().position(|(n, _)| name.matches(n))
     }
@@ -561,6 +593,8 @@ impl HeaderMap {
                     if i < self.entries.len() && self.entries[i].0.matches_name(name) {
                         return Some(i);
                     }
+                } else if self.slow & (1u64 << idx) == 0 {
+                    return None;
                 }
                 return self.entries.iter().position(|(n, _)| n.matches_name(name));
             }
@@ -586,17 +620,30 @@ impl HeaderMap {
     ) -> Option<Bytes> {
         let name = name.into();
         let value = value.into_bytes();
-        let known = match &name {
-            HeaderName::Known(k) => Some(*k),
-            HeaderName::Custom(_) => None,
-        };
+        let known = name.known();
         // 常见路径：表里没有同名条目（服务端补头基本都是"有则跳过/无则写入"），
         // 此时不需要 retain，也就不会让后续条目下标漂移。
-        if self.index_of(known, &name).is_none() {
+        let Some(at) = self.index_of(known, &name) else {
             let at = self.entries.len();
             self.entries.push((name, value));
             self.note_slot(known, at);
             return None;
+        };
+        // 单值替换快路径：同名条目只有一条时直接改写它的值，条目下标不变，
+        // 于是 52 项槽位表完全不用重建。响应侧每个请求都要改 Content-Length /
+        // Connection / Date 等头，这条快路径省掉一次 O(n) retain + O(52) memset。
+        let unique_known = known.is_some_and(|k| {
+            let idx = k as usize;
+            idx < KNOWN_COUNT && self.slow & (1u64 << idx) == 0
+        });
+        if unique_known
+            || !self
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(i, (n, _))| i != at && n.matches_name(&name))
+        {
+            return Some(std::mem::replace(&mut self.entries[at].1, value));
         }
         let mut old = None;
         self.entries.retain(|(n, v)| {
@@ -616,10 +663,7 @@ impl HeaderMap {
     /// 追加同名值（不清空旧值）。
     pub fn append(&mut self, name: impl Into<HeaderName>, value: impl HeaderValueInput) {
         let name = name.into();
-        let known = match &name {
-            HeaderName::Known(k) => Some(*k),
-            HeaderName::Custom(_) => None,
-        };
+        let known = name.known();
         let at = self.entries.len();
         self.entries.push((name, value.into_bytes()));
         self.note_slot(known, at);
@@ -739,6 +783,11 @@ impl HeaderMap {
             .any(|(n, v)| n.is_known(KnownHeader::Connection) && csv_has_token(v.as_ref(), token))
     }
 
+    /// 同名条目数（零分配，供"只有一条才跳过重写"这类判定使用）。
+    pub fn count(&self, name: impl HeaderLookup) -> usize {
+        self.entries.iter().filter(|(n, _)| name.matches(n)).count()
+    }
+
     /// 全部同名值。
     pub fn get_all(&self, name: impl HeaderLookup) -> Vec<&[u8]> {
         self.entries
@@ -754,10 +803,7 @@ impl HeaderMap {
 
     /// 供解析器直接压入（避免重复的已知头部识别开销由调用方完成）。
     pub(crate) fn push_parsed(&mut self, name: HeaderName, value: Bytes) {
-        let known = match &name {
-            HeaderName::Known(k) => Some(*k),
-            HeaderName::Custom(_) => None,
-        };
+        let known = name.known();
         let at = self.entries.len();
         self.entries.push((name, value));
         self.note_slot(known, at);
@@ -768,6 +814,7 @@ impl HeaderMap {
         for s in self.first.iter_mut() {
             *s = NO_SLOT;
         }
+        self.slow = 0;
     }
 
     /// 按名字（大小写不敏感）删除并以迭代方式重写剩余头部，用于序列化前的合并处理。
@@ -806,6 +853,7 @@ impl FromIterator<(HeaderName, Bytes)> for HeaderMap {
         let mut m = HeaderMap {
             entries: iter.into_iter().collect(),
             first: [NO_SLOT; KNOWN_COUNT],
+            slow: 0,
         };
         m.rebuild_slots();
         m
@@ -863,6 +911,115 @@ mod tests {
         );
         assert_eq!(h.get("X-A"), Some(b"1".as_slice()));
         assert_eq!(h.content_length(), None);
+    }
+
+    #[test]
+    fn constructors_normalize_known_names() {
+        // 常规构造入口会把注册名压成 Known 判别值；直接构造 Custom 的等价
+        // 名称由 `explicitly_custom_known_names_still_use_the_same_slot` 覆盖。
+        for (k, name) in KNOWN_TABLE {
+            let raw = Bytes::copy_from_slice(name.as_bytes());
+            assert!(matches!(HeaderName::from_raw(raw), HeaderName::Known(x) if x == *k));
+            assert!(matches!(HeaderName::from(*name), HeaderName::Known(x) if x == *k));
+            assert!(matches!(
+                HeaderName::from(name.to_string()),
+                HeaderName::Known(x) if x == *k
+            ));
+        }
+    }
+
+    #[test]
+    fn explicitly_custom_known_names_still_use_the_same_slot() {
+        // `HeaderName::Custom` 是公开枚举，调用方可以绕过 `from_raw` 直接构造
+        // 注册名。槽位若只登记 `Known`，空槽快路径就会对实际存在的头返回 None。
+        let host = || HeaderName::Custom(Bytes::from_static(b"Host"));
+        let mut h = HeaderMap::new();
+        h.append(host(), "first.example");
+        assert_eq!(h.get(KnownHeader::Host), Some(b"first.example".as_slice()));
+        assert!(h.contains("host"));
+        assert_eq!(h.count(KnownHeader::Host), 1);
+
+        // FromIterator 走 rebuild_slots，也必须识别直接构造的 Custom 名。
+        let h = HeaderMap::from_iter([(host(), Bytes::from_static(b"iter.example"))]);
+        assert_eq!(h.get(KnownHeader::Host), Some(b"iter.example".as_slice()));
+        assert_eq!(h.get("HOST"), Some(b"iter.example".as_slice()));
+
+        // 覆盖、删除与再次插入不能让同义条目变成两套状态。
+        let mut h = HeaderMap::from_iter([
+            (host(), Bytes::from_static(b"old")),
+            (
+                HeaderName::Known(KnownHeader::Host),
+                Bytes::from_static(b"old2"),
+            ),
+        ]);
+        assert_ne!(h.slow & (1u64 << KnownHeader::Host as usize), 0);
+        // 多值插入的旧返回值不在本用例范围内；这里只约束最终只剩一个新值。
+        h.insert(KnownHeader::Host, "new");
+        assert_eq!(h.slow & (1u64 << KnownHeader::Host as usize), 0);
+        assert_eq!(h.count(KnownHeader::Host), 1);
+        assert_eq!(h.get_all("host"), [b"new".as_slice()]);
+        assert_eq!(
+            h.remove(KnownHeader::Host),
+            Some(Bytes::from_static(b"new"))
+        );
+        assert!(!h.contains(KnownHeader::Host));
+    }
+
+    #[test]
+    fn unindexable_first_entry_falls_back_to_linear_scan() {
+        let mut h = HeaderMap::new();
+        h.entries.push((
+            HeaderName::Known(KnownHeader::Host),
+            Bytes::from_static(b"far.example"),
+        ));
+        let idx = KnownHeader::Host as usize;
+        h.slow |= 1u64 << idx;
+
+        assert_eq!(h.get(KnownHeader::Host), Some(b"far.example".as_slice()));
+        assert_eq!(
+            h.insert(KnownHeader::Host, "new"),
+            Some(Bytes::from_static(b"far.example"))
+        );
+        assert_eq!(h.count(KnownHeader::Host), 1);
+        assert_eq!(h.first[idx], NO_SLOT);
+
+        h.rebuild_slots();
+        assert_eq!(h.first[idx], 0);
+        assert_eq!(h.slow & (1u64 << idx), 0);
+    }
+
+    #[test]
+    fn absent_known_headers_do_not_need_a_linear_scan() {
+        // 表里只有自定义头时，已知头部槽位全空；快路径必须直接判无，
+        // 结果与普通线性扫描一致（这里用满表放大差异）。
+        let mut h = HeaderMap::new();
+        for i in 0..12 {
+            h.append(format!("x-custom-{i}"), "1");
+        }
+        assert!(h.get(KnownHeader::Range).is_none());
+        assert!(h.get("content-length").is_none());
+        assert!(h.remove(KnownHeader::TransferEncoding).is_none());
+        assert_eq!(h.len(), 12);
+    }
+
+    #[test]
+    fn single_value_insert_keeps_the_original_position() {
+        let mut h = HeaderMap::new();
+        h.append("x-a", "1");
+        h.append(KnownHeader::ContentType, "old");
+        h.append("x-b", "2");
+        assert_eq!(
+            h.insert(KnownHeader::ContentType, "new"),
+            Some(Bytes::from_static(b"old"))
+        );
+        let names: Vec<_> = h.iter().map(|(n, _)| n.as_str().to_string()).collect();
+        assert_eq!(names, ["x-a", "Content-Type", "x-b"]);
+        // 多值同名仍然走重建路径：只保留最后一条并放到末尾
+        h.append("set-cookie", "a=1");
+        h.append("Set-Cookie", "b=2");
+        h.insert("set-cookie", "c=3");
+        let cookies: Vec<_> = h.get_all(KnownHeader::SetCookie);
+        assert_eq!(cookies, [b"c=3".as_slice()]);
     }
 
     #[test]
@@ -1067,6 +1224,21 @@ mod tests {
                 let by_slot = m.get(*k);
                 let by_scan = m.iter().find(|(n, _)| n.is_known(*k)).map(|(_, v)| v);
                 assert_eq!(by_slot, by_scan, "{tag}: {k:?}");
+                let idx = *k as usize;
+                let mut indices = m
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (n, _))| n.is_known(*k))
+                    .map(|(i, _)| i);
+                let first_index = indices.next();
+                let needs_slow =
+                    first_index.is_some_and(|i| i >= NO_SLOT as usize) || indices.next().is_some();
+                assert_eq!(
+                    m.slow & (1u64 << idx) != 0,
+                    needs_slow,
+                    "{tag}: slow 位必须覆盖多值与不可索引条目: {k:?}"
+                );
             }
             // 自定义名同样要与扫描一致
             assert_eq!(

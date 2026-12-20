@@ -77,9 +77,15 @@ integration bug against this server, hence the callout.
   `baseUrl` is operator configuration while a path may be built from user input, so letting a path
   escape the origin (an absolute URL to another host, or a relative path that resolves there - e.g.
   `"@evil.com/x"`, which URL parsers read as userinfo + foreign host) would be a request-forgery
-  vector. Request input (path/query, method, headers) carrying CR/LF or other control characters is
-  refused: it would upgrade request input into HTTP request splitting. The C++ client additionally
-  refuses `https://` outright because it links no TLS backend, rather than downgrading silently.
+  vector. Error messages must redact URL userinfo (`user:password@`) so credentials cannot leak into
+  logs; all four SDKs implement this before including a URL in an error. Request input (path/query, method, headers)
+  carrying CR/LF or other control characters is refused: it would upgrade request input into HTTP
+  request splitting. The C++ client additionally refuses `https://` outright because it links no
+  TLS backend, rather than downgrading silently.
+- **Credentials stay out of diagnostics**: URL userinfo is redacted on **every** error path (including
+  transport failures), not just origin-refusal paths; printing/logging a client object must not reveal
+  configured `Authorization` / `Cookie` values. A non-positive timeout is clamped to a minimal window
+  or rejected — never interpreted as "no timeout" (Go's `http.Client.Timeout = 0`).
 - **Status codes the SDKs surface distinctly**: `400` bad request, `404` not found, `405` method not
   allowed, `409` conflict, `413` too large, `429` rate limited (carries `Retry-After`), `501` not
   implemented (reserved stub endpoints), `503` unavailable (draining / breaker open / concurrency gate).

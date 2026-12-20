@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-full"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -80,6 +80,8 @@ xorevia-lite = { workspace = true, features = [
 
 [features]
 default = []
+# 中文语言包（编译期数据 crate；默认英文）
+i18n-zh = ["xorevia-lite/i18n-zh"]
 
 [lints]
 workspace = true

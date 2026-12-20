@@ -182,7 +182,7 @@ impl<'a, T: Transport> AcmeClient<'a, T> {
 
     /// 触发挑战（POST 空 JSON）。
     pub async fn trigger_challenge(&self, url: &str) -> Result<(), AcmeError> {
-        let nonce = self.nonce_from_any(&url).await?;
+        let nonce = self.nonce_from_any(url).await?;
         let body = self.signed(url, &nonce, &json!({}))?;
         let resp = self.transport.request(url, "POST", &body).await?;
         if !(200..300).contains(&resp.status) {
@@ -233,7 +233,7 @@ impl<'a, T: Transport> AcmeClient<'a, T> {
     }
 
     fn signed(&self, url: &str, nonce: &str, payload: &Value) -> Result<String, AcmeError> {
-        let kid = self.kid.as_deref().ok_or_else(|| AcmeError::NoAccount)?;
+        let kid = self.kid.as_deref().ok_or(AcmeError::NoAccount)?;
         self.key
             .sign(url, nonce, Some(kid), payload)
             .map_err(|_| AcmeError::Signing)

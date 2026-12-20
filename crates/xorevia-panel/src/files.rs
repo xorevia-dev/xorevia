@@ -369,7 +369,12 @@ pub async fn read(RawRequest(req): RawRequest) -> Result<Json<serde_json::Value>
 }
 
 /// `POST /api/panel/files/write` —— 写文件（JSON: path / content）。
-pub async fn write(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
+///
+/// 审计 L-m：写入成功与否都记一行 `panel-audit`（谁、从哪、写了哪个路径）。
+pub async fn write(
+    Payload(body): Payload,
+    RawRequest(req): RawRequest,
+) -> Result<Json<serde_json::Value>> {
     let v: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| AppError::BadRequest("请求体不是合法 JSON".into()))?;
     let raw = v["path"].as_str().unwrap_or_default().to_string();
@@ -377,7 +382,22 @@ pub async fn write(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
     if raw.is_empty() {
         return Err(AppError::BadRequest("缺少 path".into()));
     }
-    let file = validate_abs(&raw)?;
+    let outcome = write_target(&raw, &content);
+    crate::audit::record(
+        &req,
+        "files.write",
+        &format!("path={raw:?} bytes={}", content.len()),
+        &outcome,
+    );
+    outcome
+}
+
+/// 实际的写入路径（校验 → 保护根 → 设备闸 → 落盘）。
+///
+/// 拆成独立函数是为了让 `write` 能拿到 `Result` 去记审计——成功与失败
+/// 都是审计要覆盖的事件，`?` 直接往上抛就记不到了。
+fn write_target(raw: &str, content: &str) -> Result<Json<serde_json::Value>> {
+    let file = validate_abs(raw)?;
     // 写入与删除同一道可用性保护：把 `C:\Windows` 本身整个覆盖掉
     // 与 `remove_dir_all` 一样不可撤销（子目录不拦，正常运维不受影响）
     if is_protected_root(&file) {
@@ -394,11 +414,30 @@ pub async fn write(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
 }
 
 /// `POST /api/panel/files/rename` —— 重命名 / 移动（JSON: from / to）。
-pub async fn rename(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
+///
+/// 审计 L-m：移动（含跨目录）是不可逆操作，成功与失败都记一行。
+pub async fn rename(
+    Payload(body): Payload,
+    RawRequest(req): RawRequest,
+) -> Result<Json<serde_json::Value>> {
     let v: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| AppError::BadRequest("请求体不是合法 JSON".into()))?;
-    let from = validate_abs(v["from"].as_str().unwrap_or_default())?;
-    let to = validate_abs(v["to"].as_str().unwrap_or_default())?;
+    let from = v["from"].as_str().unwrap_or_default().to_string();
+    let to = v["to"].as_str().unwrap_or_default().to_string();
+    let outcome = rename_target(&from, &to);
+    crate::audit::record(
+        &req,
+        "files.rename",
+        &format!("from={from:?} to={to:?}"),
+        &outcome,
+    );
+    outcome
+}
+
+/// 实际的重命名路径（校验 → 保护根 → 存在性 → 落盘）。
+fn rename_target(from: &str, to: &str) -> Result<Json<serde_json::Value>> {
+    let from = validate_abs(from)?;
+    let to = validate_abs(to)?;
     // rename 原先没有任何保护根检查：`/etc → /etc.bak` 在 root 下可以直接
     // 得手（Windows 系统目录多半被锁失败，Linux root 下则是真实的破坏）
     for (label, p) in [("源", &from), ("目标", &to)] {
@@ -428,17 +467,38 @@ pub async fn rename(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
 ///
 /// 三道闸：路径校验 → 保护根 → 存在性。删除是不可逆操作，所以**整批要么全成功
 /// 要么整体失败**（先把每个都验完再动手），避免删到一半失败留下半套状态。
-pub async fn delete(Payload(body): Payload) -> Result<Json<serde_json::Value>> {
+///
+/// 审计 L-m：整批的去向记一行（成功与失败都记；路径列表有上界，见
+/// [`crate::audit`] 的行长约束——超长 detail 会被截断，操作者与结果不丢）。
+pub async fn delete(
+    Payload(body): Payload,
+    RawRequest(req): RawRequest,
+) -> Result<Json<serde_json::Value>> {
     let v: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| AppError::BadRequest("请求体不是合法 JSON".into()))?;
     let arr = v["paths"]
         .as_array()
         .ok_or_else(|| AppError::BadRequest("缺少 paths 数组".into()))?;
+    let paths: Vec<String> = arr
+        .iter()
+        .map(|it| it.as_str().unwrap_or_default().to_string())
+        .collect();
 
+    let outcome = delete_targets(&paths);
+    crate::audit::record(
+        &req,
+        "files.delete",
+        &format!("count={} paths={paths:?}", paths.len()),
+        &outcome,
+    );
+    outcome
+}
+
+/// 实际的删除路径（逐个校验 → 保护根 → 存在性 → 整批删除）。
+fn delete_targets(paths: &[String]) -> Result<Json<serde_json::Value>> {
     // 先全部校验
-    let mut targets: Vec<PathBuf> = Vec::with_capacity(arr.len());
-    for it in arr {
-        let raw = it.as_str().unwrap_or_default();
+    let mut targets: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for raw in paths {
         let p = validate_abs(raw)?;
         if is_protected_root(&p) {
             return Err(AppError::BadRequest(format!(

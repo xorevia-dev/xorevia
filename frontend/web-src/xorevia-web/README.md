@@ -1,11 +1,17 @@
+<p align="center">
+  <img src="https://resources.xorevia.net/ico/xorevia.png" alt="Xorevia" width="96" />
+</p>
+
+English | [简体中文](README_ZH.md)
+
 # xorevia-web
 
-Xorevia 管理面板的前端源码。Next.js 静态导出，产物 `out/` 由 Xorevia 的静态引擎托管。
+Frontend source for the Xorevia management panel. A Next.js static export whose `out/` artifacts are hosted by Xorevia's static engine.
 
 ```bash
 npm install
-npm run build     # 产出 out/，手工复制到 ../../web/（仓库的 src/frontend/web/）
-npm run dev       # 开发时单独的 Next 进程；/api/panel 在此端口不可达
+npm run build     # produces out/, then at the repo root run node frontend/sync-web.mjs to sync into frontend/web/
+npm run dev       # a separate Next process for development; /api/panel is unreachable on this port
 ```
 
-面板数据全部来自客户端轮询 `/api/panel/**`，不依赖 Node 服务端运行时。
+All panel data comes from the client polling `/api/panel/**`; there is no Node server runtime dependency.

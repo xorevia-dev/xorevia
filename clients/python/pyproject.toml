@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xorevia-client"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.3"
 description = "Official Python client for the Xorevia web framework (zero runtime dependencies)"
 readme = "README.md"
 requires-python = ">=3.10"

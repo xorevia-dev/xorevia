@@ -26,8 +26,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use xorevia::prelude::*;
 use serde::Deserialize;
+use xorevia::prelude::*;
 
 use xorevia_app_shared::{AssemblyConfig, SecretToken, StaticMode};
 
@@ -90,6 +90,9 @@ pub struct StandaloneConfig {
     pub auth: AuthSection,
     /// `[log]`：日志级别（`error|warn|info|debug|trace`，默认 `info`）。
     pub log: LogSection,
+    /// `[i18n]`：进程默认语言。语言包是编译期能力（如 feature `i18n-zh`），
+    /// 配置里只选择已编入的那一个；缺省英文。
+    pub i18n: I18nSection,
     /// `[auth_basic]`：HTTP Basic 认证（feature `basic-auth` 未编译时该节必须缺失）。
     pub auth_basic: Option<AuthBasicSection>,
     /// `[error_page]`：状态码 → 页面（feature `error-page`）。
@@ -277,10 +280,33 @@ pub struct MailSection {
     pub listeners: Vec<MailListener>,
 }
 
+/// 错误消息 / Debug 里的 `auth_http` 不能带 userinfo：运维常把 auth 服务
+/// 的口令写进 URL，一行启动失败日志就足以泄露它。
+fn redact_auth_http(raw: &str) -> String {
+    // 无 scheme 的坏输入也要脱敏：启动期错误恰恰最常出现在这类拼错的配置上。
+    let (prefix, rest) = match raw.find("://") {
+        Some(pos) => (&raw[..pos + 3], &raw[pos + 3..]),
+        None => ("", raw),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(at) = authority.find('@') {
+        return format!(
+            "{prefix}***@{}{}",
+            &authority[at + 1..],
+            &rest[authority_end..]
+        );
+    }
+    raw.to_string()
+}
+
 impl std::fmt::Debug for MailSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MailSection")
-            .field("auth_http", &self.auth_http)
+            .field(
+                "auth_http",
+                &self.auth_http.as_deref().map(redact_auth_http),
+            )
             .field(
                 "auth_http_header_names",
                 &self.auth_http_headers.keys().collect::<Vec<_>>(),
@@ -343,12 +369,14 @@ impl MailSection {
             (false, rest)
         } else {
             return Err(format!(
-                "auth_http = {url:?} must start with http:// or https://"
+                "auth_http = {:?} must start with http:// or https://",
+                redact_auth_http(url)
             ));
         };
         if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(format!(
-                "auth_http = {url:?} has an empty or illegal authority"
+                "auth_http = {:?} has an empty or illegal authority",
+                redact_auth_http(url)
             ));
         }
         if is_tls && self.auth_http_ca.is_empty() {
@@ -627,6 +655,9 @@ pub struct TlsSection {
     /// `ssl_conf_command` 原生写法：每项 `"<Name> <Value>"`（只支持 `Ciphersuites` / `Groups`）。
     pub conf_commands: Vec<String>,
     /// `ssl_verify_client`：`off` / `on` / `optional` / `optional_no_ca`。
+    ///
+    /// ⚠️ `optional_no_ca` 只请求客户端证书、**不校验证书链**（任意证书都过），
+    /// 不是 mTLS；启动期会打 WARN（审计 L-4）。
     pub verify_client: Option<String>,
     /// `ssl_verify_depth`：`0` = 不限；缺省不限（nginx 默认 1，见 agent/14 §6.13）。
     pub verify_depth: Option<usize>,
@@ -917,8 +948,8 @@ fn normalize_cors_origins(raw: Option<&Vec<String>>) -> Result<Option<Vec<String
 pub struct PanelSection {
     /// 是否挂 `/api/panel/**`（默认 false）。
     ///
-    /// 面板**没有配置期口令**：首次打开时页面要求设置管理员用户名/口令，之后
-    /// 用它登录换 `HttpOnly` 会话 Cookie。面板只允许回环对端可达
+    /// 面板**没有配置期登录口令**：首次打开时需用 `setup_token` 换取创建管理员的
+    /// 资格，之后用它登录换 `HttpOnly` 会话 Cookie。面板只允许回环对端可达
     /// （`PanelGuard`），远程访问请走 SSH 隧道。
     pub enabled: Option<bool>,
     /// 账号与会话的 SQLite 库文件（默认相对工作目录的 `xorevia-panel.db`）。
@@ -926,6 +957,11 @@ pub struct PanelSection {
     /// 口令哈希（bcrypt）与会话摘要都在这个文件里，Unix 上权限收到 0600。
     /// 忘记口令 = 停服务删掉它，下次打开重新初始化。
     pub db: Option<PathBuf>,
+    /// 首次初始化管理员的一次性 Bearer 凭证；已有账号时不需要。
+    ///
+    /// 空库启动时必填，避免同机任意用户抢先创建管理员。令牌不进日志与 Debug。
+    #[serde(default)]
+    pub setup_token: Option<String>,
     /// 面板接受的非本地 Host 白名单（DNS rebinding 防护，2026-11-16）。
     ///
     /// 不写 = 只接受 `localhost` / `127.0.0.0/8` / `::1`。通过域名或同机反代
@@ -980,6 +1016,62 @@ pub struct LogSection {
     pub access_log_format: Option<String>,
     /// 访问日志落盘路径（nginx `access_log /path`；None = stdout）。
     pub access_log_path: Option<PathBuf>,
+}
+
+/// `[i18n]`：进程默认语言（编译期语言包的选择，不是运行时加载）。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct I18nSection {
+    /// 语言标签（如 `zh` / `zh-CN`）。缺省英文；非英语语言必须已经编入
+    /// 对应 feature（如 `i18n-zh`），否则启动期报错而不是静默退回英文。
+    pub locale: Option<String>,
+}
+
+impl I18nSection {
+    /// 纯结构 + 编译期能力校验；`--check` 与测试都能走到。
+    pub fn validate(&self) -> Result<(), String> {
+        let Some(raw) = self.locale.as_deref() else {
+            return Ok(());
+        };
+        let tag = raw.trim();
+        if tag.is_empty() {
+            return Err("[i18n].locale 不能是空白字符串".into());
+        }
+        if tag.chars().any(char::is_control) {
+            return Err("[i18n].locale 不能包含控制字符".into());
+        }
+        if !xorevia::locale::supports(tag) {
+            let available = xorevia::locale::available()
+                .iter()
+                .map(|l| l.as_str().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "[i18n].locale = {tag:?} 没有编入当前二进制（可用: {available}）；\
+                 请用对应 feature 重新编译（如 --features i18n-zh）或改用英文"
+            ));
+        }
+        Ok(())
+    }
+
+    /// 注册并切换语言包；启动与 SIGHUP 重载共用。
+    ///
+    /// 校验通过后仍可能因为语言包缺失失败——两条路径都必须显式失败，
+    /// 不能把"配置写了 zh、实际仍返回英文"变成静默行为。
+    pub fn install(&self) -> Result<(), String> {
+        let Some(raw) = self.locale.as_deref() else {
+            // 启动时进程默认就是英文；但热重载可能刚从非英语配置切回来，
+            // 缺省节必须显式复位，否则删除 `[i18n]` 后旧语言会继续生效。
+            xorevia::locale::install(xorevia::i18n::DEFAULT_LOCALE)
+                .map(|_| ())
+                .map_err(|e| format!("[i18n] 恢复默认英文失败: {e}"))?;
+            return Ok(());
+        };
+        let tag = raw.trim();
+        xorevia::locale::install(tag)
+            .map(|_| ())
+            .map_err(|e| format!("[i18n].locale = {tag:?}: {e}"))
+    }
 }
 
 /// nginx 风格时长：`30s` / `500ms` / `2m` / 裸数字（秒）。
@@ -1103,8 +1195,8 @@ impl StandaloneConfig {
     /// 部署安全校验：MCP 显式开启必须带令牌；业务 API 非回环监听必须带
     /// `[auth].token`。panel/MCP 默认关闭，不能再靠"缺省开启但只回环"作为边界。
     ///
-    /// 面板不用配置期令牌：它有"首次打开初始化管理员 + 会话 Cookie"
-    /// （`xorevia::panel::auth`），凭据在库里而不是在配置里。
+    /// 面板没有配置期登录口令：首次初始化需用 `[panel].setup_token` 换取建号资格，
+    /// 之后靠 SQLite 里的管理员口令 + 会话 Cookie（`xorevia::panel::auth`）。
     ///
     /// 单独放在 `validate()` 之外：那里校验配置本身，这里校验"配置绑到哪张网卡"。
     /// 所有启动与 SIGHUP 重载路径都必须经过本函数。
@@ -1131,9 +1223,14 @@ impl StandaloneConfig {
             .as_deref()
             .is_some_and(|token| !token.trim().is_empty());
         if self.mcp_enabled() && !has_mcp_token {
-            return Err(
-                "[mcp].token 必须配置非空白令牌：[mcp] 显式 enabled=true 时\
+            return Err("[mcp].token 必须配置非空白令牌：[mcp] 显式 enabled=true 时\
                  不能只依赖回环闸（面板的账号体系只管面板）"
+                .into());
+        }
+        if self.panel_enabled() && self.server.proxy_protocol.unwrap_or(false) {
+            return Err(
+                "[panel] 与 proxy_protocol 不能同时开启：PROXY 头可伪造回环直连对端，\
+                 面板初始化与登录接口不得依赖可被伪造的 peer_ip"
                     .into(),
             );
         }
@@ -1220,6 +1317,27 @@ impl StandaloneConfig {
         #[cfg(feature = "secure-link")]
         self.build_secure_link()
             .map_err(|e| ctx(format!("secure_link: {e}")))?;
+        // 审计 L-9：坏的 access_log_format 原本要到装配期才 panic（app-shared
+        // 装配点 `panic!("access_log_format 无效")`），`--check` 查不出来、进程
+        // 直接崩。预编译与装配**同一口径**（有 geo 命名变量时 compile_with），
+        // 把它变成干净的启动期配置错误。
+        #[cfg(feature = "access-log")]
+        if let Some(fmt) = self.log.access_log_format.as_deref() {
+            #[cfg(feature = "geo")]
+            if let Some(named) = self.build_geo().map_err(|e| ctx(format!("geo: {e}")))? {
+                xorevia::access_log::Format::compile_with(fmt, named.as_ref())
+                    .map_err(|e| ctx(format!("log.access_log_format: {e}")))?;
+            } else {
+                xorevia::access_log::Format::compile(fmt)
+                    .map_err(|e| ctx(format!("log.access_log_format: {e}")))?;
+            }
+            #[cfg(not(feature = "geo"))]
+            xorevia::access_log::Format::compile(fmt)
+                .map_err(|e| ctx(format!("log.access_log_format: {e}")))?;
+        }
+        self.i18n
+            .validate()
+            .map_err(|e| ctx(format!("i18n: {e}")))?;
         if let Some(m) = self.mail.as_ref() {
             m.validate().map_err(|e| ctx(format!("mail: {e}")))?;
             #[cfg(feature = "mail")]
@@ -1310,6 +1428,23 @@ impl StandaloneConfig {
                 "server.worker_processes = 0 非法（至少 1；单进程多线程请写 1 或省略）".into(),
             ));
         }
+        // 每个 worker 都会执行同一套监听绑定。`listeners = 1` 且没有继承套接字时，
+        // 第二个进程必然在同一地址上 EADDRINUSE；必须在预检期要求真正的端口复用，
+        // 不能等到 master 已拉起部分 worker 后才以子进程退出暴露问题。
+        if cfg!(unix) && self.server.worker_processes.is_some_and(|n| n > 1) {
+            if self.server.listeners.unwrap_or(1) <= 1 {
+                return Err(ctx(
+                    "worker_processes > 1 需要设置 server.listeners > 1（SO_REUSEPORT）；\
+                     否则各 worker 会重复绑定同一监听地址"
+                        .into(),
+                ));
+            }
+            if !cfg!(feature = "reuseport") {
+                return Err(ctx(
+                    "worker_processes > 1 需要启用 reuseport feature 后重新编译".into(),
+                ));
+            }
+        }
         if self
             .server
             .pid
@@ -1344,10 +1479,7 @@ impl StandaloneConfig {
             // 开关 = 行为（第九轮 5-1）：`[tls]` 存在就必须产出至少一个 HTTPS 端点。
             // `listen` 为空且没有带 listen 的 [[tls.sni]] 时，一个 TLS 端点都不会绑，
             // 启动横幅却会打 "+ TLS"、明文端点照常服务——配置说开了其实没开。
-            let global = t
-                .listen
-                .iter()
-                .any(|s| !s.trim().is_empty());
+            let global = t.listen.iter().any(|s| !s.trim().is_empty());
             let per_vhost = t
                 .sni
                 .iter()
@@ -1440,6 +1572,15 @@ impl StandaloneConfig {
                  'tls' feature — rebuild with --features tls or remove the section"
                     .into(),
             );
+        }
+        if let Some(tag) = self.i18n.locale.as_deref()
+            && !xorevia::locale::supports(tag)
+        {
+            return Err(format!(
+                "[i18n].locale = {tag:?} but no language pack for it is compiled into \
+                 this binary — rebuild with the matching i18n-* feature (e.g. i18n-zh) \
+                 or remove the section"
+            ));
         }
         if let Some(st) = self.r#static.as_ref().filter(|s| s.enabled)
             && !has("static-engine")
@@ -1553,12 +1694,15 @@ impl StandaloneConfig {
             }
             // STARTTLS 需要证书与 TLS 栈；只开 `mail` 的二进制必须在这里拒绝，
             // 否则要到 bind 阶段才失败（`--check` 就应当拦住）。
-            let needs_tls = m.auth_http.as_deref().is_some_and(|url| url.starts_with("https://"))
+            let needs_tls = m
+                .auth_http
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://"))
                 || !m.auth_http_ca.is_empty()
                 || !m.upstream_tls_ca.is_empty()
-                || m.upstream_tls.as_deref().is_some_and(|policy| {
-                    policy.trim().eq_ignore_ascii_case("require-tls")
-                })
+                || m.upstream_tls
+                    .as_deref()
+                    .is_some_and(|policy| policy.trim().eq_ignore_ascii_case("require-tls"))
                 || m.listeners.iter().any(|l| {
                     mail_starttls_token(l.starttls.as_deref()).unwrap_or("off") != "off"
                         || l.cert.is_some()
@@ -1811,6 +1955,15 @@ impl StandaloneConfig {
             cors_allowed_origins: normalize_cors_origins(g.cors_allowed_origins.as_ref())?,
             panel_enabled: self.panel.enabled,
             panel_db: self.panel.db.clone(),
+            panel_setup_token: SecretToken::new(match self.panel.setup_token.as_deref() {
+                // 与 auth.rs 的 setup_token_matches(presented.trim()) 同口径：
+                // 配置里的首尾空白不能成为令牌的一部分，否则永远匹配不上。
+                Some(token) if self.panel_enabled() && token.trim().is_empty() => {
+                    return Err("[panel].setup_token is empty/whitespace".into());
+                }
+                Some(token) if token.trim().is_empty() => None,
+                other => other.map(|t| t.trim().to_owned()),
+            }),
             // DNS rebinding 的配置出口：启动期就把非法项拦下（空串/带斜杠/带空白
             // 的主机名不可能出现在 Host 头里，写错等于给了一个永远打不开的后门）
             panel_allowed_hosts: match &self.panel.allowed_hosts {
@@ -2155,8 +2308,8 @@ impl StandaloneConfig {
                 .map_err(|e| format!("auth_http_header {name:?}: {e}"))?;
         }
         for path in &m.auth_http_ca {
-            let pem = std::fs::read(path)
-                .map_err(|e| format!("auth_http_ca {}: {e}", path.display()))?;
+            let pem =
+                std::fs::read(path).map_err(|e| format!("auth_http_ca {}: {e}", path.display()))?;
             server = server.auth_http_ca(&pem);
         }
         if let Some(allow) = m.allow_plaintext_auth_http {
@@ -2405,6 +2558,16 @@ impl StandaloneConfig {
                     "invalid ssl_verify_client '{mode}': expected off / on / optional / optional_no_ca"
                 ))
             })?;
+            // 审计 L-4：optional_no_ca 只是"请求客户端证书但不校验链"，运维
+            // 常误以为开了 mTLS。启动期留痕，避免"配置了却没生效"静默发生。
+            if matches!(parsed, xorevia::tls::ClientVerify::OptionalNoCa) {
+                xorevia::telemetry::warn(
+                    "atlas-config",
+                    "ssl_verify_client=optional_no_ca：请求客户端证书但**不校验证书链**，\
+                     任意客户端证书都会被接受——这不是 mTLS；需要真实校验请用 on/optional \
+                     并配置 client_ca",
+                );
+            }
             cfg = cfg.verify_client(parsed);
         }
         if let Some(depth) = t.verify_depth {
@@ -2554,7 +2717,33 @@ fn parse_size_bytes(raw: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
     use super::*;
+
+    // `I18nSection::install` 修改进程级 locale；相关用例不能并行切换语言。
+    static I18N_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn i18n_test_guard() -> MutexGuard<'static, ()> {
+        I18N_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn auth_http_userinfo_never_appears_in_errors_or_debug() {
+        let raw = "http://admin:top-secret@127.0.0.1:8080/auth";
+        let redacted = redact_auth_http(raw);
+        assert!(!redacted.contains("top-secret"), "{redacted}");
+        assert!(redacted.contains("127.0.0.1:8080/auth"), "{redacted}");
+        let mut section = MailSection {
+            auth_http: Some(raw.to_string()),
+            ..MailSection::default()
+        };
+        assert!(!format!("{section:?}").contains("top-secret"));
+        // 缺 scheme 的错误也不能回显口令
+        section.auth_http = Some("admin:top-secret@host/auth".to_string());
+        let err = section.validate().expect_err("非 http 前缀必须报错");
+        assert!(!err.contains("top-secret"), "{err}");
+    }
 
     // ---- duration 解析（nginx 风格）----
 
@@ -2658,12 +2847,8 @@ mod tests {
     /// 第九轮 5-3：`[auth_basic].user_file` 指向不存在/非普通文件时预检必须拦住。
     #[test]
     fn auth_basic_user_file_must_be_a_readable_regular_file() {
-        let err = parse("[auth_basic]\nuser_file = 'definitely-missing-htpasswd-x'\n")
-            .unwrap_err();
-        assert!(
-            err.contains("auth_basic.user_file"),
-            "实际错误: {err}"
-        );
+        let err = parse("[auth_basic]\nuser_file = 'definitely-missing-htpasswd-x'\n").unwrap_err();
+        assert!(err.contains("auth_basic.user_file"), "实际错误: {err}");
     }
 
     #[test]
@@ -3063,6 +3248,28 @@ listen = "0.0.0.0:8443"
     }
 
     #[test]
+    fn panel_setup_token_maps_and_is_redacted() {
+        let cfg: StandaloneConfig =
+            toml::from_str("[panel]\nsetup_token = 'setup-secret'\n").unwrap();
+        let gov = cfg.assembly_config().unwrap();
+        assert_eq!(gov.panel_setup_token.as_deref(), Some("setup-secret"));
+        assert!(!format!("{gov:?}").contains("setup-secret"));
+        // 首尾空白不能变成令牌的一部分（比较端会对 presented 做 trim）
+        let spaced: StandaloneConfig =
+            toml::from_str("[panel]\nsetup_token = '  spaced-secret  '\n").unwrap();
+        let gov = spaced.assembly_config().unwrap();
+        assert_eq!(gov.panel_setup_token.as_deref(), Some("spaced-secret"));
+    }
+
+    #[test]
+    fn panel_and_proxy_protocol_are_mutually_exclusive() {
+        let cfg: StandaloneConfig =
+            toml::from_str("[server]\nproxy_protocol = true\n[panel]\nenabled = true\n").unwrap();
+        let err = cfg.check_exposed_admin_surface().unwrap_err();
+        assert!(err.contains("proxy_protocol"), "actual: {err}");
+    }
+
+    #[test]
     fn auth_token_maps_to_assembly_and_is_redacted() {
         let cfg: StandaloneConfig = toml::from_str("[auth]\ntoken = 'user-secret'\n").unwrap();
         let gov = cfg.assembly_config().unwrap();
@@ -3182,7 +3389,10 @@ listen = "0.0.0.0:8443"
         assert!(!dbg_mcp.contains("s3cret"), "{dbg_mcp}");
         assert!(dbg_mcp.contains("<redacted>"), "{dbg_mcp}");
         let dbg_gov = format!("{gov:?}");
-        assert!(!dbg_gov.contains("s3cret"), "AssemblyConfig 的 Debug 泄漏了令牌");
+        assert!(
+            !dbg_gov.contains("s3cret"),
+            "AssemblyConfig 的 Debug 泄漏了令牌"
+        );
     }
 
     // ---- [server].dual_stack / quic_retry（2026-11-14）----
@@ -3329,6 +3539,80 @@ memory_cache = 1048576
     }
 
     #[test]
+    fn i18n_defaults_to_english_and_rejects_blank_locale() {
+        let cfg: StandaloneConfig = toml::from_str("[i18n]\n").unwrap();
+        assert!(cfg.i18n.locale.is_none());
+        cfg.validate(Path::new("test.toml"))
+            .expect("缺省英文不需要任何 feature");
+
+        let cfg: StandaloneConfig = toml::from_str("[i18n]\nlocale = '   '\n").unwrap();
+        let err = cfg
+            .validate(Path::new("test.toml"))
+            .expect_err("空白 locale 必须在启动期报错");
+        assert!(err.contains("i18n"), "actual: {err}");
+        assert!(err.contains("空白"), "actual: {err}");
+    }
+
+    #[test]
+    fn i18n_absent_section_resets_a_previous_reload_language() {
+        use xorevia::i18n::{LanguagePack, set_locale};
+
+        let _guard = i18n_test_guard();
+        xorevia::i18n::register_pack(LanguagePack::new("qz").with("error.not_found", "临时语言"))
+            .unwrap();
+        set_locale("qz").unwrap();
+
+        // 模拟从 `locale = "qz"` 的旧配置重载到没有 `[i18n]` 的新配置。
+        I18nSection::default()
+            .install()
+            .expect("缺省配置应恢复英文基线");
+        let installed = xorevia::i18n::locale().as_str().to_string();
+        let message = xorevia::i18n::translate("error.not_found");
+        set_locale("en").unwrap();
+
+        assert_eq!(installed, "en");
+        assert_eq!(message, "Resource not found");
+    }
+
+    #[test]
+    fn i18n_english_regional_variants_validate_without_a_pack() {
+        for tag in ["en-US", "en-GB"] {
+            let cfg: StandaloneConfig =
+                toml::from_str(&format!("[i18n]\nlocale = '{tag}'\n")).unwrap();
+            cfg.validate(Path::new("test.toml"))
+                .expect("英语地区变体应回退到始终可用的英文基线");
+            cfg.check_feature_compatibility(&xorevia::enabled_features())
+                .expect("英文基线不依赖 i18n-* feature");
+        }
+    }
+
+    #[cfg(feature = "i18n-zh")]
+    #[test]
+    fn i18n_zh_is_accepted_when_the_pack_is_compiled() {
+        let _guard = i18n_test_guard();
+        let cfg: StandaloneConfig = toml::from_str("[i18n]\nlocale = 'zh-CN'\n").unwrap();
+        cfg.validate(Path::new("test.toml"))
+            .expect("i18n-zh 已编入，zh-CN 走基础语言回退");
+        cfg.check_feature_compatibility(&xorevia::enabled_features())
+            .expect("i18n-zh 必须出现在 enabled_features");
+        assert!(xorevia::locale::supports("zh"));
+    }
+
+    #[cfg(not(feature = "i18n-zh"))]
+    #[test]
+    fn i18n_zh_is_rejected_without_the_pack() {
+        let cfg: StandaloneConfig = toml::from_str("[i18n]\nlocale = 'zh'\n").unwrap();
+        let err = cfg
+            .validate(Path::new("test.toml"))
+            .expect_err("未编入中文包必须报错");
+        assert!(err.contains("i18n-zh"), "actual: {err}");
+        let err = cfg
+            .check_feature_compatibility(&xorevia::enabled_features())
+            .expect_err("feature 兼容检查也必须拦下");
+        assert!(err.contains("i18n-zh"), "actual: {err}");
+    }
+
+    #[test]
     fn error_page_section_is_rejected_without_the_feature() {
         let cfg: StandaloneConfig =
             toml::from_str("[error_page]\nfallback = '/50x.html'\n").unwrap();
@@ -3370,6 +3654,24 @@ memory_cache = 1048576
             .check_feature_compatibility(&["panel", "mcp"])
             .expect_err("must require access-log");
         assert!(err.contains("'access-log' feature"), "actual: {err}");
+    }
+
+    /// 审计 L-9：坏的 access_log_format 必须在 `--check`/启动期报成干净的
+    /// 配置错误，而不是装配期 panic（旧行为：`--check` 通过、真实启动进程崩）。
+    #[test]
+    #[cfg(feature = "access-log")]
+    fn bad_access_log_format_is_rejected_at_validate() {
+        let cfg: StandaloneConfig =
+            toml::from_str("[log]\naccess_log_format = '$not_a_real_var'\n").unwrap();
+        let err = cfg
+            .validate(Path::new("test.toml"))
+            .expect_err("未知日志变量必须在 validate 阶段被拒绝");
+        assert!(err.contains("access_log_format"), "actual: {err}");
+
+        // 合法格式照常通过
+        let ok: StandaloneConfig =
+            toml::from_str("[log]\naccess_log_format = '$remote_addr $status'\n").unwrap();
+        ok.validate(Path::new("test.toml")).expect("合法格式应通过");
     }
 
     #[test]
@@ -3490,7 +3792,10 @@ path = '/ok.html'
             "/404.html"
         );
         let rule = pages.rule_for(xorevia::StatusCode::from_u16(502)).unwrap();
-        assert_eq!(rule.rewrite_status, Some(xorevia::StatusCode::from_u16(200)));
+        assert_eq!(
+            rule.rewrite_status,
+            Some(xorevia::StatusCode::from_u16(200))
+        );
     }
 
     #[cfg(feature = "geo")]
@@ -3549,7 +3854,11 @@ value = 'lan'
         .unwrap();
         cfg.validate(Path::new("test.toml")).unwrap();
         let gov = cfg.assembly_config().unwrap();
-        assert_eq!(gov.static_dir_listing, Some(true), "autoindex 必须送到装配层");
+        assert_eq!(
+            gov.static_dir_listing,
+            Some(true),
+            "autoindex 必须送到装配层"
+        );
         assert_eq!(
             gov.static_dir_format,
             Some(xorevia::static_files::DirFormat::Json)
@@ -3632,9 +3941,10 @@ value = 'lan'
         let err = rejected.validate(Path::new("test.toml")).unwrap_err();
         assert!(err.contains("allow_plaintext_listeners"), "actual: {err}");
 
-        let cfg: StandaloneConfig = toml::from_str(&mail_toml("allow_plaintext_listeners = true"))
-            .unwrap();
-        cfg.validate(Path::new("test.toml")).expect("显式放行后合法");
+        let cfg: StandaloneConfig =
+            toml::from_str(&mail_toml("allow_plaintext_listeners = true")).unwrap();
+        cfg.validate(Path::new("test.toml"))
+            .expect("显式放行后合法");
         let m = cfg.mail.as_ref().expect("节存在");
         assert_eq!(
             normalize_mail_listen(&m.listeners[0].listen).unwrap(),
@@ -3648,9 +3958,9 @@ value = 'lan'
     #[test]
     fn non_loopback_plaintext_listener_requires_explicit_opt_in() {
         // 显式放行
-        let cfg: StandaloneConfig = toml::from_str(&mail_toml("allow_plaintext_listeners = true"))
-            .unwrap();
-        assert!(cfg.validate(Path::new("t.toml")).is_ok());
+        let cfg: StandaloneConfig =
+            toml::from_str(&mail_toml("allow_plaintext_listeners = true")).unwrap();
+        assert!(cfg.mail.as_ref().expect("mail section").validate().is_ok());
         // starttls = only：凭据不走明文，不需要放行（注意不用 mail_toml——
         // 它会追加一个裸端口明文监听，把"本例只测 starttls only"污染掉）
         let cfg: StandaloneConfig = toml::from_str(
@@ -3659,14 +3969,14 @@ value = 'lan'
              starttls = 'only'\ncert = 'c.pem'\nkey = 'k.pem'\n",
         )
         .unwrap();
-        assert!(cfg.validate(Path::new("t.toml")).is_ok());
+        assert!(cfg.mail.as_ref().expect("mail section").validate().is_ok());
         // 回环监听：不出网卡，明文可接受
         let cfg: StandaloneConfig = toml::from_str(
             "[mail]\nauth_http = 'http://127.0.0.1:9000/auth'\n\
              [[mail.listeners]]\nlisten = '127.0.0.1:110'\nprotocol = 'pop3'\n",
         )
         .unwrap();
-        assert!(cfg.validate(Path::new("t.toml")).is_ok());
+        assert!(cfg.mail.as_ref().expect("mail section").validate().is_ok());
     }
 
     #[test]
@@ -3692,7 +4002,12 @@ value = 'lan'
              [[mail.listeners]]\nlisten = '110'\nprotocol = 'pop3'\n",
         )
         .unwrap();
-        let err = https.validate(Path::new("t.toml")).unwrap_err();
+        let err = https
+            .mail
+            .as_ref()
+            .expect("mail section")
+            .validate()
+            .unwrap_err();
         assert!(err.contains("auth_http_ca"), "actual: {err}");
 
         let https: StandaloneConfig = toml::from_str(
@@ -3702,7 +4017,12 @@ value = 'lan'
              [[mail.listeners]]\nlisten = '110'\nprotocol = 'pop3'\n",
         )
         .unwrap();
-        https.validate(Path::new("t.toml")).expect("HTTPS + CA 应合法");
+        https
+            .mail
+            .as_ref()
+            .expect("mail section")
+            .validate()
+            .expect("HTTPS + CA 应合法");
 
         for (text, needle) in [
             (
@@ -3811,13 +4131,16 @@ value = 'lan'
     #[cfg(feature = "mail")]
     #[test]
     fn mail_log_format_is_checked_at_validate() {
-        let cfg: StandaloneConfig =
-            toml::from_str(&mail_toml("access_log_format = '$mail_nope'\n")).unwrap();
+        let cfg: StandaloneConfig = toml::from_str(&mail_toml(
+            "allow_plaintext_listeners = true\naccess_log_format = '$mail_nope'\n",
+        ))
+        .unwrap();
         let err = cfg.validate(Path::new("t.toml")).unwrap_err();
         assert!(err.contains("access_log_format"), "actual: {err}");
 
         // 默认（不写格式）必须能构造出 nginx mail 预设
-        let cfg: StandaloneConfig = toml::from_str(&mail_toml("")).unwrap();
+        let cfg: StandaloneConfig =
+            toml::from_str(&mail_toml("allow_plaintext_listeners = true\n")).unwrap();
         assert!(cfg.mail_server().unwrap().is_some());
     }
 
@@ -3835,12 +4158,18 @@ value = 'lan'
             let err = parse(text).unwrap_err();
             assert!(err.contains("unknown field"), "{text}\nactual: {err}");
         }
-        // 合法的新键必须能解析（不是被 deny_unknown_fields 误伤）
-        let cfg = parse(
-            "[server]\npid = '/tmp/xorevia.pid'\nworker_processes = 4\n\n\
-             [static]\nenabled = true\nimage_filter_buffer = '2m'\nimage_filter_jpeg_quality = 80\n",
-        )
-        .expect("新键应在支持面内");
+        // 合法的新键必须能解析（不是被 deny_unknown_fields 误伤）。
+        // 多进程配置同时给足监听套接字；未编译 reuseport 的 Unix 组合按 C-274
+        // 在 validate 阶段拒绝，但字段本身仍应按原值反序列化。
+        let new_keys = "[server]\npid = '/tmp/xorevia.pid'\nworker_processes = 4\nlisteners = 4\n\n\
+                        [static]\nenabled = true\nimage_filter_buffer = '2m'\nimage_filter_jpeg_quality = 80\n";
+        if cfg!(all(unix, not(feature = "reuseport"))) {
+            let err = parse(new_keys).expect_err("无 reuseport 时必须拒绝多进程配置");
+            assert!(err.contains("reuseport"), "actual: {err}");
+        } else {
+            parse(new_keys).expect("新键应在支持面内");
+        }
+        let cfg: StandaloneConfig = toml::from_str(new_keys).expect("新键应能反序列化");
         assert_eq!(cfg.server.worker_processes, Some(4));
         assert_eq!(
             cfg.server.pid.as_deref(),
@@ -3957,11 +4286,28 @@ value = 'lan'
         let err = parse("[server]\npid = ''\n").unwrap_err();
         assert!(err.contains("server.pid"), "actual: {err}");
 
-        let cfg = parse("[server]\nworker_processes = 4\npid = '/run/xorevia.pid'\n").unwrap();
-        assert_eq!(cfg.server.worker_processes, Some(4));
+        let configured =
+            "[server]\nworker_processes = 4\nlisteners = 4\npid = '/run/xorevia.pid'\n";
+        if cfg!(all(unix, not(feature = "reuseport"))) {
+            let err = parse(configured).expect_err("无 reuseport 时必须在预检期拒绝");
+            assert!(err.contains("reuseport"), "actual: {err}");
+        } else {
+            let cfg = parse(configured).unwrap();
+            assert_eq!(cfg.server.worker_processes, Some(4));
+            assert_eq!(cfg.server.listeners, Some(4));
+        }
         let cfg = parse("").unwrap();
         assert_eq!(cfg.server.worker_processes, None);
         assert!(cfg.server.pid.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiple_workers_require_multiple_reuseport_sockets() {
+        let err = parse("[server]\nworker_processes = 2\n").unwrap_err();
+        assert!(err.contains("listeners > 1"), "actual: {err}");
+        // 单进程多线程不需要 reuseport，默认配置必须继续可用。
+        parse("[server]\nworker_processes = 1\n").unwrap();
     }
 
     #[test]
@@ -4020,9 +4366,15 @@ value = 'lan'
     fn normal_small_config_file_still_loads() {
         let dir = config_fixture_dir("small");
         let path = dir.join("ok.toml");
-        std::fs::write(&path, "[server]\nworker_processes = 4\n").expect("写小配置");
-        let cfg = StandaloneConfig::load(&path).expect("正常小文件必须仍可读");
-        assert_eq!(cfg.server.worker_processes, Some(4));
+        std::fs::write(&path, "[server]\nworker_processes = 4\nlisteners = 4\n").expect("写小配置");
+        let loaded = StandaloneConfig::load(&path);
+        if cfg!(all(unix, not(feature = "reuseport"))) {
+            let err = loaded.expect_err("无 reuseport 时必须在预检期拒绝");
+            assert!(err.contains("reuseport"), "actual: {err}");
+        } else {
+            let cfg = loaded.expect("正常小文件必须仍可读");
+            assert_eq!(cfg.server.worker_processes, Some(4));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

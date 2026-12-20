@@ -16,9 +16,17 @@ pub const DEFAULT_MAX_SESSIONS: usize = 1024;
 /// 容量配置的绝对上限，防止宿主误把上限写成近乎无穷大而重新引入内存耗尽。
 pub const MAX_SESSIONS_LIMIT: usize = 65_536;
 
-struct Table {
-    map: HashMap<String, Instant>,
+struct Session {
+    last_seen: Instant,
+    created: Instant,
 }
+
+struct Table {
+    map: HashMap<String, Session>,
+}
+
+/// 会话绝对寿命：持续活动只能延长空闲 TTL，不能让泄露的 ID 永久有效。
+const ABSOLUTE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// 可克隆共享的会话表；克隆 `Mcp` 时仍指向同一张表。
 #[derive(Clone)]
@@ -56,7 +64,10 @@ impl SessionTable {
                 push_hex_byte(b, &mut id);
             }
             let mut table = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            table.map.retain(|_, seen| now.duration_since(*seen) < ttl);
+            table.map.retain(|_, session| {
+                now.duration_since(session.last_seen) < ttl
+                    && now.duration_since(session.created) < ABSOLUTE_TTL
+            });
             if table.map.len() >= self.max_sessions {
                 return None;
             }
@@ -64,7 +75,13 @@ impl SessionTable {
             if table.map.contains_key(&id) {
                 continue;
             }
-            table.map.insert(id.clone(), now);
+            table.map.insert(
+                id.clone(),
+                Session {
+                    last_seen: now,
+                    created: now,
+                },
+            );
             return Some(id);
         }
     }
@@ -74,8 +91,11 @@ impl SessionTable {
         let now = Instant::now();
         let mut table = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match table.map.get_mut(id) {
-            Some(seen) if now.duration_since(*seen) < ttl => {
-                *seen = now;
+            Some(session)
+                if now.duration_since(session.last_seen) < ttl
+                    && now.duration_since(session.created) < ABSOLUTE_TTL =>
+            {
+                session.last_seen = now;
                 true
             }
             Some(_) => {
@@ -146,6 +166,22 @@ mod tests {
         assert!(
             table.create(Duration::from_secs(60)).is_some(),
             "过期项应释放名额"
+        );
+    }
+
+    #[test]
+    fn absolute_ttl_cannot_be_extended_by_activity() {
+        let table = SessionTable::new(1);
+        let id = table.create(Duration::from_secs(60)).unwrap();
+        {
+            let mut inner = table.inner.lock().unwrap();
+            let session = inner.map.get_mut(&id).unwrap();
+            session.created = Instant::now() - ABSOLUTE_TTL - Duration::from_secs(1);
+            session.last_seen = Instant::now();
+        }
+        assert!(
+            !table.validate(&id, Duration::from_secs(60)),
+            "持续活动不能越过绝对寿命"
         );
     }
 

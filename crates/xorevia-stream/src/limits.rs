@@ -290,7 +290,7 @@ mod tests {
         // 计数从 0 起：第一次 check 立即触发一次（表空无效果），
         // 之后每 REQ_SWEEP_INTERVAL 次触发一次——走满整个间隔才会轮到下一次
         for i in 0..=REQ_SWEEP_INTERVAL {
-            assert!(lr.check(&format!("k{i}")), "高频键应当放行");
+            assert!(lr.check(format!("k{i}")), "高频键应当放行");
         }
         assert!(
             lr.buckets.get(&"old".to_string()).is_none(),

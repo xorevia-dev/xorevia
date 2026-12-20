@@ -18,7 +18,7 @@ use super::method::Method;
 use super::response::Response;
 use crate::util::buf;
 use crate::util::clock;
-use crate::util::str::push_u64;
+use crate::util::str::{push_u64, u64_digits};
 
 /// 报体框架决策结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +78,18 @@ pub fn prepare(resp: &mut Response, ctx: &EncodeCtx) -> Prepared {
         } else {
             len
         };
-        resp.headers_mut().insert(KnownHeader::ContentLength, len);
+        // 静态资源等场景已经声明了规范值：逐字节比对后原地跳过，省掉
+        // 一次 O(n) 替换 + 一次 Bytes 分配。非规范写法（如 "0042"）仍照旧
+        // 改写成规范十进制，保持对外字节不变。
+        let mut digits = [0u8; 20];
+        let rendered = u64_digits(len, &mut digits);
+        // 只有"恰好一条且已是规范十进制"才跳过：多条同名 CL 必须照旧由
+        // insert 收敛成一条，不能因为首值恰好正确就把重复声明留给对端。
+        let already_canonical = resp.headers().count(KnownHeader::ContentLength) == 1
+            && resp.headers().get(KnownHeader::ContentLength) == Some(rendered);
+        if !already_canonical {
+            resp.headers_mut().insert(KnownHeader::ContentLength, len);
+        }
         Framing::Length(len)
     } else {
         // 流式
@@ -250,7 +261,7 @@ pub async fn write<S: AsyncWrite + Unpin>(
             }
             Body::File(f) => {
                 io.write_all(&head).await?;
-                written = write_file(io, &f.path, f.start, f.len, &f.prefix, f.file.as_ref()).await?;
+                written = write_file(io, &f).await?;
             }
             _ => {
                 io.write_all(&head).await?;
@@ -279,27 +290,20 @@ pub async fn write<S: AsyncWrite + Unpin>(
 /// `prefix` 非空时先原样写出（FLV/MP4 伪流式合成头），其余从 `start` 起读 `len` 字节。
 async fn write_file<S: AsyncWrite + Unpin>(
     io: &mut S,
-    path: &std::path::Path,
-    start: u64,
-    len: u64,
-    prefix: &[u8],
-    opened: Option<&std::sync::Arc<std::fs::File>>,
+    body: &super::body::FileBody,
 ) -> io::Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     let mut written = 0u64;
-    if !prefix.is_empty() {
-        io.write_all(prefix).await?;
-        written += prefix.len() as u64;
+    if !body.prefix.is_empty() {
+        io.write_all(&body.prefix).await?;
+        written += body.prefix.len() as u64;
     }
-    let mut file = match opened {
-        Some(file) => tokio::fs::File::from_std(file.try_clone()?),
-        None => tokio::fs::File::open(path).await?,
-    };
-    if start > 0 {
-        file.seek(io::SeekFrom::Start(start)).await?;
+    let mut file = body.open_for_send().await?;
+    if body.start > 0 {
+        file.seek(io::SeekFrom::Start(body.start)).await?;
     }
-    let mut remaining = len;
+    let mut remaining = body.len;
     let mut total = 0u64;
     let mut chunk = vec![0u8; 64 * 1024];
     while remaining > 0 {
@@ -490,6 +494,17 @@ mod tests {
         assert_eq!(resp.headers().content_length(), Some(5));
         assert_eq!(resp.headers().get(KnownHeader::Connection), None);
         assert!(resp.headers().contains(KnownHeader::Date));
+    }
+
+    #[tokio::test]
+    async fn duplicate_content_length_is_still_collapsed() {
+        // 快路径只在"恰好一条且已规范"时跳过；业务 append 出重复 CL
+        // 必须照旧被 insert 收敛成一条，不能把非法响应留给对端。
+        let mut resp = Response::text("hello");
+        resp.headers_mut().append(KnownHeader::ContentLength, "5");
+        let p = prepare(&mut resp, &ctx(Method::Get, Version::Http11, true));
+        assert_eq!(p.framing, Framing::Length(5));
+        assert_eq!(resp.headers().count(KnownHeader::ContentLength), 1);
     }
 
     #[tokio::test]

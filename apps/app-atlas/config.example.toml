@@ -119,6 +119,7 @@
 #conf_commands = ["Groups X25519:P-384"] # nginx ssl_conf_command 原生写法（只认 Ciphersuites/Groups）
 #client_ca = ["/etc/xorevia/client-ca.pem"] # mTLS（nginx ssl_client_certificate）
 #verify_client = "optional"              # nginx ssl_verify_client：off/on/optional/optional_no_ca
+#                                        # ⚠ optional_no_ca 只要证书、不校验链（任意证书都过），不是 mTLS；启动期打 WARN
 #verify_depth = 2                        # nginx ssl_verify_depth（0 或缺省 = 不限）
 #session_cache = "shared:xorevia:10m"       # nginx ssl_session_cache：off/none/builtin[:n]/shared:name:size
 #session_timeout = "5m"                  # nginx ssl_session_timeout（缺省 5m）
@@ -209,9 +210,11 @@
 # 运维面板 /api/panel/**（系统/监控/站点/文件管理）。缺省 false。
 # 未编译 feature `panel` 时开启会启动期报错。
 #
-# 面板没有配置期令牌：**首次打开时页面要求设置管理员用户名/口令**，之后用它
-# 登录换 HttpOnly 会话 Cookie（默认 8 小时，滑动续期）。账号与会话存在 db 指向的
+# 面板没有配置期登录口令：**首次打开需填写一次性 setup_token，再设置管理员用户名/口令**，
+# 之后用它登录换 HttpOnly 会话 Cookie（默认 8 小时，滑动续期）。账号与会话存在 db 指向的
 # SQLite 文件里（Unix 上权限 0600）；忘记口令 = 停服务删掉该文件，下次重新初始化。
+# 空库启动时 setup_token 必填；已有账号后不再使用。面板不能与 proxy_protocol 同时开启。
+#setup_token = "replace-with-a-long-random-one-time-token"
 #db = "xorevia-panel.db"      # 缺省：进程工作目录下的这个文件
 #allowed_hosts = []           # 用域名/同机反代访问面板时把域名列在这里
 #enabled = true
@@ -238,6 +241,12 @@
 # 格式里的 `$var` 与文档 17 §2.8 的变量表一致；未知变量会在启动期报错。
 #access_log_format = '$time_iso8601 $remote_addr "$request" $status $body_bytes_sent $request_time ms'
 #access_log_path = "/var/log/xorevia/access.log"   # 不写 = stdout
+
+# ------------------------------------------------------------------ [i18n]
+# 进程默认语言。语言包是**编译期**能力：非英语语言必须用对应 feature 编入
+# （中文 = `--features i18n-zh`），否则 `--check`/启动期直接报错，不会静默退回英文。
+#[i18n]
+#locale = "zh"   # 缺省英文（en 永远可用）
 
 # ----------------------------------------------------------- [auth_basic]
 # HTTP Basic 认证（nginx auth_basic / auth_basic_user_file）。需要 `basic-auth` feature。

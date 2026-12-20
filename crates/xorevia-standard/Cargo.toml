@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-standard"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -49,6 +49,8 @@ mail = ["xorevia-lite/mail"]
 mail-tls = ["xorevia-lite/mail-tls"]
 stream = ["xorevia-lite/stream"]
 stream-tls = ["xorevia-lite/stream-tls"]
+# 中文语言包（编译期数据 crate；默认英文）
+i18n-zh = ["xorevia-lite/i18n-zh"]
 # 运维面板（/api/panel/**）：2026-11-11 从 app 装配层抽出的组件包
 panel = ["xorevia-lite/panel"]
 # AI MCP 服务端：2026-11-12 新增

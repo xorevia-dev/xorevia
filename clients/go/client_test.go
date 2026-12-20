@@ -40,6 +40,28 @@ func newTestClient() *Client { return NewClient(baseURL) }
 
 // ---------------------------------------------------------------- probes
 
+func TestRedactURLRemovesUserinfoPassword(t *testing.T) {
+	cases := []struct{ raw, want string }{
+		{
+			"http://user:super-secret-token@127.0.0.1:8080/api/health",
+			"http://***@127.0.0.1:8080/api/health",
+		},
+		{
+			"//user:super-secret-token@[::1]:8080/api/health",
+			"//***@[::1]:8080/api/health",
+		},
+	}
+	for _, tc := range cases {
+		got := redactURL(tc.raw)
+		if got != tc.want {
+			t.Fatalf("redactURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if strings.Contains(got, "super-secret-token") || strings.Contains(got, "user") {
+			t.Fatalf("userinfo leaked: %s", got)
+		}
+	}
+}
+
 func TestHealthAndReady(t *testing.T) {
 	c := newTestClient()
 	h, err := c.System.Health(context.Background())
@@ -76,15 +98,19 @@ func TestInfoReportsFrameworkAndHonestExtensions(t *testing.T) {
 	if info.Service == "" {
 		t.Error("service must be reported")
 	}
-	// The four unwired capability crates must be listed wired:false — never silently omitted.
+	// 接线状态必须跟随实际构建；未启用的能力不能被静默省略。
+	features := make(map[string]bool, len(info.Features))
+	for _, feature := range info.Features {
+		features[feature] = true
+	}
 	var h2 bool
 	for _, e := range info.Extensions {
 		if e.Crate == "xorevia-h2" {
 			h2 = true
-			if e.Wired {
-				t.Error("xorevia-h2 must be wired:false")
+			if e.Wired != features["http2"] {
+				t.Errorf("xorevia-h2 wired=%v, want features[http2]=%v", e.Wired, features["http2"])
 			}
-			if e.Reason == "" {
+			if !e.Wired && e.Reason == "" {
 				t.Error("an unwired extension must carry a reason")
 			}
 		}
@@ -308,6 +334,32 @@ func TestNonHTTPSchemeIsRefused(t *testing.T) {
 	}
 	if !strings.Contains(connErr.Error(), "only http/https") {
 		t.Errorf("unexpected message: %v", connErr)
+	}
+}
+
+func TestClientStringRedactsCredentials(t *testing.T) {
+	c := NewClient("http://user:top-secret@127.0.0.1:8080").
+		WithHeader("Authorization", "Bearer top-secret-token").
+		WithHeader("X-Trace", "visible")
+	printed := fmt.Sprintf("%+v", c)
+	for _, secret := range []string{"top-secret-token", "top-secret"} {
+		if strings.Contains(printed, secret) {
+			t.Errorf("client dump leaked %q: %s", secret, printed)
+		}
+	}
+	if !strings.Contains(printed, "visible") || !strings.Contains(printed, "<redacted>") {
+		t.Errorf("expected redacted dump with harmless headers intact: %s", printed)
+	}
+}
+
+func TestNonPositiveTimeoutIsClamped(t *testing.T) {
+	c := NewClient("http://127.0.0.1:1").WithTimeout(0)
+	if c.HTTP.Timeout <= 0 {
+		t.Fatal("WithTimeout(0) must not mean an unbounded request")
+	}
+	c.WithTimeout(-time.Second)
+	if c.HTTP.Timeout <= 0 {
+		t.Fatal("negative timeout must be clamped too")
 	}
 }
 

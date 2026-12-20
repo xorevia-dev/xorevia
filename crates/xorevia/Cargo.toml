@@ -1,6 +1,6 @@
 [package]
 name = "xorevia"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition = "2024"
 rust-version = "1.97"
@@ -78,6 +78,7 @@ xorevia-geoip = { workspace = true, optional = true }
 xorevia-dav = { workspace = true, optional = true }
 xorevia-image-filter = { workspace = true, optional = true }
 xorevia-acme = { workspace = true, optional = true }
+xorevia-i18n-zh = { workspace = true, optional = true }
 
 # ---- 基线依赖：运行时 + 序列化 + 缓冲 + 扫描，协议层零第三方 HTTP 依赖 ----
 tokio = { version = "1", features = [
@@ -140,6 +141,8 @@ default = [
 # 注意：能力必须**转发进组件 crate**，否则 xorevia-static 的压缩/缓存头路径编译不进来
 # （历史上 static-engine 门面 feature 从未打开过 xorevia-static/compress，动态压缩是死代码）。
 static-engine = ["dep:xorevia-static"]
+# 静态资源热更新：转发到组件 crate 的 notify 文件监听（默认关闭）。
+watch = ["static-engine", "xorevia-static/watch"]
 cache-control = ["static-engine", "xorevia-static/cache-control"]
 range = ["static-engine", "xorevia-static/range"]
 # `precompress` 已删除：全工作区没有一处 `#[cfg(feature = "precompress")]`，它只是
@@ -298,6 +301,8 @@ multipart = ["dep:xorevia-multipart"]
 image-filter = ["dep:xorevia-image-filter"]
 # 自研 ACME 客户端（DNS-01 / HTTP-01 / TLS-ALPN-01 / 自定义头验证）
 acme = ["dep:xorevia-acme"]
+# 中文语言包：编译期数据 crate（默认英文；打开后可用 `[i18n].locale = "zh"` 切换）
+i18n-zh = ["dep:xorevia-i18n-zh"]
 
 full = [
     "default",

@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use super::Version;
 use super::body::Body;
-use super::headers::{HeaderMap, HeaderName, KnownHeader};
+use super::headers::{HeaderLookup, HeaderMap, HeaderName, KnownHeader};
 use super::method::Method;
 use super::request::Request;
 use super::status::StatusCode;
@@ -369,10 +369,16 @@ pub enum BodyPlan {
 /// 根据头部决定报体框架（含走私防护校验）。
 pub fn plan_body(headers: &HeaderMap) -> Result<BodyPlan, ParseError> {
     let has_te = headers.contains(KnownHeader::TransferEncoding);
-    let cl_values = headers.get_all(KnownHeader::ContentLength);
+    // 每请求都会走这里，`get_all` 的 `Vec` 分配纯属浪费：直接迭代同名条目，
+    // 保留"重复值必须全部一致"的严格口径。
+    let mut cl_values = headers
+        .iter()
+        .filter(|(n, _)| KnownHeader::ContentLength.matches(n))
+        .map(|(_, v)| v);
+    let first_cl = cl_values.next();
 
     if has_te {
-        if !cl_values.is_empty() {
+        if first_cl.is_some() {
             // 同时出现两者有请求走私风险，服务端必须拒绝
             return Err(ParseError::AmbiguousFraming);
         }
@@ -384,25 +390,25 @@ pub fn plan_body(headers: &HeaderMap) -> Result<BodyPlan, ParseError> {
         };
     }
 
-    match cl_values.as_slice() {
-        [] => Ok(BodyPlan::None),
-        [one] => parse_content_length(one)
-            .map(BodyPlan::Fixed)
-            .ok_or(ParseError::ContentLength),
-        many => {
-            // 多值必须全部相同
-            let first = parse_content_length(many[0]).ok_or(ParseError::ContentLength)?;
-            for v in &many[1..] {
-                if parse_content_length(v) != Some(first) {
-                    return Err(ParseError::ContentLength);
-                }
-            }
-            Ok(BodyPlan::Fixed(first))
+    let Some(first) = first_cl else {
+        return Ok(BodyPlan::None);
+    };
+    let first = parse_content_length(first).ok_or(ParseError::ContentLength)?;
+    // 多值必须全部相同
+    for v in cl_values {
+        if parse_content_length(v) != Some(first) {
+            return Err(ParseError::ContentLength);
         }
     }
+    Ok(BodyPlan::Fixed(first))
 }
 
-fn parse_content_length(v: &[u8]) -> Option<u64> {
+/// 严格解析单个 `Content-Length` 值：只接受 HTTP OWS + 十进制数字。
+///
+/// 代理读上游响应时也必须走这里：若用 `str::trim().parse()`，上游的
+/// `+5` / `5\xc2\xa0` 会被当成合法长度，与前端解析器的分帧口径分叉
+/// （请求走私的前置条件）。
+pub fn parse_content_length(v: &[u8]) -> Option<u64> {
     // 分帧字段只能用 HTTP OWS（SP/HTAB）填充。不能用 `str::trim()`：它按
     // Unicode White_Space 吞掉 U+00A0 等多字节空白，会让严格按 ASCII 解析
     // 的前端与 xorevia 对同一条报文得出不同 Content-Length，形成走私前置条件。
@@ -435,9 +441,15 @@ pub fn build_request(head: Bytes, limits: &ParserLimits) -> Result<Request, Pars
 
     // RFC 9112 §3.2：含多个 Host 头或 Host 值为空的请求必须拒绝。
     // 前置代理若按「最后一个 Host」路由而 xorevia 取首个，会造成 vhost/ACL 口径分叉。
-    let hosts = headers.get_all(KnownHeader::Host);
-    if hosts.len() > 1 || hosts.first().is_some_and(|h| trim_ows(h).is_empty()) {
-        return Err(ParseError::InvalidHost);
+    {
+        let mut hosts = headers
+            .iter()
+            .filter(|(n, _)| KnownHeader::Host.matches(n))
+            .map(|(_, v)| v);
+        let host = hosts.next();
+        if hosts.next().is_some() || host.is_some_and(|h| trim_ows(h).is_empty()) {
+            return Err(ParseError::InvalidHost);
+        }
     }
 
     let uri = Uri::parse(target).ok_or(ParseError::InvalidUri)?;

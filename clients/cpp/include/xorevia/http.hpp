@@ -12,7 +12,10 @@
 // Socket layer: Winsock on Windows, BSD sockets elsewhere. The `#ifdef` is the only platform split.
 #pragma once
 
+#include <chrono>
 #include <string>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -70,6 +73,26 @@ inline void close_socket(int fd) {
 #endif
 }
 
+inline bool set_socket_timeouts(int fd, int timeout_ms) {
+#ifdef _WIN32
+    DWORD tv = static_cast<DWORD>(timeout_ms > 0 ? timeout_ms : 1);
+    return setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_RCVTIMEO,
+                      reinterpret_cast<const char*>(&tv), sizeof(tv)) == 0
+        && setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_SNDTIMEO,
+                      reinterpret_cast<const char*>(&tv), sizeof(tv)) == 0;
+#else
+    // POSIX 上 tv_sec=tv_usec=0 表示"无限等待"而非"立即超时"，因此和 Windows
+    // 分支一样把 0 夹到 1ms；否则调用方 expired() 与 setsockopt 之间的极小
+    // 竞态会让 deadline 失效，recv 可被对端无限挂住。
+    const int ms = timeout_ms > 0 ? timeout_ms : 1;
+    timeval tv{};
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0
+        && setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+#endif
+}
+
 /// True when `s` contains a C0 control byte or DEL.
 ///
 /// These bytes have no business in a request line or a header: CR/LF written straight onto the
@@ -94,6 +117,19 @@ struct ParsedUrl {
     bool valid = false;
     std::string error;
 };
+
+/// 删除 authority 中的 userinfo，避免连接异常回显密码/token。
+inline std::string redact_url(const std::string& url) {
+    const std::string sep = "://";
+    auto scheme_end = url.find(sep);
+    if (scheme_end == std::string::npos) return "<invalid URL>";
+    auto rest = scheme_end + sep.size();
+    auto path_start = url.find('/', rest);
+    auto authority_end = path_start == std::string::npos ? url.size() : path_start;
+    auto at = url.rfind('@', authority_end);
+    if (at == std::string::npos || at < rest) return url;
+    return url.substr(0, rest) + "***@" + url.substr(at + 1);
+}
 
 inline ParsedUrl parse_url(const std::string& url) {
     ParsedUrl out;
@@ -193,6 +229,13 @@ inline HttpResponse exchange(const HttpRequest& req) {
         return res;
     }
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(req.timeout_ms);
+    auto remaining_ms = [&deadline]() -> int {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        return left > 0 ? static_cast<int>(left) : 0;
+    };
+    auto expired = [&remaining_ms]() { return remaining_ms() == 0; };
+
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -212,18 +255,8 @@ inline HttpResponse exchange(const HttpRequest& req) {
         fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
 #endif
-        // Best-effort timeouts; a failure here does not abort the attempt.
-#ifdef _WIN32
-        DWORD tv = static_cast<DWORD>(req.timeout_ms);
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-#else
-        timeval tv{};
-        tv.tv_sec = req.timeout_ms / 1000;
-        tv.tv_usec = (req.timeout_ms % 1000) * 1000;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
+        if (expired()) break;
+        set_socket_timeouts(fd, remaining_ms());
         if (::connect(fd, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) break;
         close_socket(fd);
         fd = -1;
@@ -252,6 +285,12 @@ inline HttpResponse exchange(const HttpRequest& req) {
 
     std::size_t sent = 0;
     while (sent < out.size()) {
+        if (expired()) {
+            close_socket(fd);
+            res.error = "request deadline exceeded";
+            return res;
+        }
+        set_socket_timeouts(fd, remaining_ms());
         int n = ::send(fd, out.data() + sent, static_cast<int>(out.size() - sent), 0);
         if (n <= 0) {
             close_socket(fd);
@@ -266,9 +305,16 @@ inline HttpResponse exchange(const HttpRequest& req) {
     // (or a man on the wire) can feed bytes until the client OOMs. Fail loudly at a generous
     // limit instead - this SDK is for JSON APIs, not bulk downloads.
     constexpr std::size_t kMaxResponseBytes = 64u * 1024u * 1024u;
+    constexpr std::size_t kMaxHeaderBytes = 64u * 1024u;
     std::string incoming;
     char buf[8192];
     while (true) {
+        if (expired()) {
+            close_socket(fd);
+            res.error = "request deadline exceeded";
+            return res;
+        }
+        set_socket_timeouts(fd, remaining_ms());
         int n = ::recv(fd, buf, sizeof(buf), 0);
         if (n == 0) break;
         if (n < 0) {
@@ -280,6 +326,17 @@ inline HttpResponse exchange(const HttpRequest& req) {
             break;  // partial read after a header/body start: use what we have
         }
         incoming.append(buf, static_cast<std::size_t>(n));
+        const auto header_end = incoming.find("\r\n\r\n");
+        if (header_end != std::string::npos && header_end > kMaxHeaderBytes) {
+            close_socket(fd);
+            res.error = "response headers exceed 65536 bytes";
+            return res;
+        }
+        if (header_end == std::string::npos && incoming.size() > kMaxHeaderBytes) {
+            close_socket(fd);
+            res.error = "response headers exceed 65536 bytes";
+            return res;
+        }
         if (incoming.size() > kMaxResponseBytes) {
             close_socket(fd);
             res.error = "response exceeds " + std::to_string(kMaxResponseBytes) + " bytes";

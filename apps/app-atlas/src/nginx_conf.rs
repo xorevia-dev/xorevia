@@ -656,8 +656,12 @@ fn map_listen(cfg: &mut StandaloneConfig, d: &Directive) -> Result<(), String> {
             // QUIC 强制 TLS 1.3，因此 `quic` 同时把端点登记为 TLS（nginx 同义）。
             "http2" => cfg.server.http2 = Some(true),
             "quic" => quic = true,
-            // 单站点进程里 `default_server` 没有可竞争的虚拟主机，接受。
-            "default_server" => {}
+            // 与 `user` / `daemon on` 同口径拒绝：多端点时 nginx 的
+            // default_server 决定"未匹配 Host 落到哪个监听"，本框架没有
+            // 可竞争的 server 块，静默接受会让运维误以为已生效（B-19）。
+            "default_server" => {
+                return Err(unsupported("listen ... default_server", d.line));
+            }
             other if other.starts_with("backlog=") => {
                 cfg.server.backlog = Some(
                     other[8..]

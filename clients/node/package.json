@@ -1,6 +1,6 @@
 {
   "name": "@xorevia-dev/client",
-  "version": "0.0.1-alpha.1",
+  "version": "0.0.1-alpha.3",
   "description": "Official JavaScript/TypeScript client for the Xorevia web framework (zero runtime dependencies)",
   "license": "MIT",
   "homepage": "https://www.xorevia.net",
@@ -28,7 +28,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xorevia-dev/xorevia-atlas.git",
+    "url": "git+https://github.com/xorevia-dev/xorevia.git",
     "directory": "clients/node"
   },
   "keywords": [

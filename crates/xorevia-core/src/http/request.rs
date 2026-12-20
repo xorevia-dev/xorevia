@@ -277,6 +277,109 @@ impl Request {
         self.remote_addr = Some(addr);
     }
 
+    /// 复制内部重派发所需的**连接事实**（13 C-233）。
+    ///
+    /// [`Extensions`] 的 `Clone` 刻意是空实现（大部分请求扩展不可克隆），所以
+    /// `Request::get` 重建的内部请求不能靠 `extensions().clone()` 继承上下文。
+    /// 这里只复制由连接层/可信代理链写入、且会被后续鉴权与缓存键消费的薄标记；
+    /// 请求 ID、路由变量、上游 trace、面板登录用户等**请求级状态**不复制，
+    /// 避免一次内部跳转沿用原请求的结果或把旧 trace 串到新请求上。
+    ///
+    /// 特别注意：不能只复制 `remote_addr`。ACL 只认 `PeerInfo`，而 TLS 协议
+    /// 维度只认 `TlsEstablished`；漏掉它们会让内部请求丢失来源判定，并让
+    /// HTTPS 与明文请求落入同一个缓存键。
+    pub fn inherit_connection_facts_from(&mut self, original: &Request) {
+        self.apply_connection_facts(&crate::context::ConnectionFacts::from_request(original));
+    }
+
+    /// 应用事先保存的连接事实快照。内部重派发必须在原请求被消费前取快照，
+    /// 不能等 `inner.call(req)` 之后再读原请求。
+    pub fn apply_connection_facts(&mut self, facts: &crate::context::ConnectionFacts) {
+        self.remote_addr = facts.remote_addr;
+        if let Some(peer) = facts.peer {
+            self.extensions_mut().insert(peer);
+        }
+        if let Some(proxy) = facts.proxy_protocol_peer {
+            self.extensions_mut().insert(proxy);
+        }
+        if let Some(tls) = facts.tls {
+            self.extensions_mut().insert(tls);
+        }
+        if facts.trusted_proxy_hop {
+            self.extensions_mut()
+                .insert(crate::context::TrustedProxyHop);
+        }
+    }
+
+    /// 当前请求的连接事实快照。
+    pub fn connection_facts(&self) -> crate::context::ConnectionFacts {
+        crate::context::ConnectionFacts::from_request(self)
+    }
+
+    /// 为内部 GET 复制访问控制所需的请求头（13 C-233）。
+    ///
+    /// 内部重定向是同一条客户端请求的继续，不是一次全新的匿名请求：ACL 的
+    /// header 条件、BasicAuth 之后的凭证链、SecureLink 的签名参数（在 query，
+    /// 由 target 保留）、可信代理链与自定义身份头都必须仍可判定。旧实现只带
+    /// `Host`，导致 `deny` 规则带 header 条件时因谓词不匹配而落到默认 allow。
+    ///
+    /// 只剔除与"方法变为 GET、报体清空"不相容的逐跳/报体/条件头；`Cookie`、
+    /// `Authorization`、`X-Forwarded-For` 等**端到端访问上下文原样保留**。
+    /// 调用方随后可覆盖 `Host`，并自行插入内部跳转标记。
+    pub fn copy_access_headers_from(&mut self, original: &Request) {
+        self.copy_access_headers(original.headers());
+    }
+
+    /// 同 [`Request::copy_access_headers_from`]，但适用于原请求已被消费、
+    /// 只来得及保存头部快照的内部重派发。
+    pub fn copy_access_headers(&mut self, original: &HeaderMap) {
+        self.headers = original.clone();
+        // `Connection: X-Hop` 的名单会随 Connection 一起被删，必须先把 token
+        // 收集出来，否则内部目标再次代理时无法知道 X-Hop 也是逐跳头。
+        // 先拥有这些名字，避免持有对旧 HeaderMap 内部字节的借用再做删除。
+        let mut nominated = Vec::new();
+        for field in ["connection", "proxy-connection"] {
+            for value in self.headers.get_all(field) {
+                for token in value.split(|b| *b == b',') {
+                    let token = token.trim_ascii();
+                    if !token.is_empty()
+                        && let Ok(name) = std::str::from_utf8(token)
+                    {
+                        nominated.push(name.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        for name in nominated {
+            self.headers.remove_all(name.as_str());
+        }
+        for name in [
+            KnownHeader::ContentLength,
+            KnownHeader::ContentType,
+            KnownHeader::TransferEncoding,
+            KnownHeader::Expect,
+            KnownHeader::Upgrade,
+            KnownHeader::Connection,
+            KnownHeader::Trailer,
+            KnownHeader::Range,
+            KnownHeader::IfRange,
+            KnownHeader::IfMatch,
+            KnownHeader::IfUnmodifiedSince,
+        ] {
+            // 同名多行也必须全部删除；只删首个会留下错误的分帧/条件语义。
+            self.headers.remove_all(name);
+        }
+        for name in [
+            "proxy-connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+        ] {
+            self.headers.remove_all(name);
+        }
+    }
+
     #[inline]
     pub fn extensions(&self) -> &Extensions {
         &self.extensions
@@ -401,5 +504,62 @@ impl Request {
             || path
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PeerInfo, ProxyProtocolPeer, TlsEstablished, TrustedProxyHop};
+
+    #[test]
+    fn internal_copy_drops_headers_named_by_connection() {
+        let mut original = Request::get("/original");
+        let headers = original.headers_mut();
+        headers.insert(KnownHeader::Connection, "X-Hop, X-Second-Hop");
+        headers.append("X-Hop", b"one".to_vec());
+        headers.append("X-Second-Hop", b"two".to_vec());
+        headers.append("X-End-To-End", b"keep".to_vec());
+        headers.insert(KnownHeader::Authorization, "Bearer keep");
+
+        let mut internal = Request::get("/internal");
+        internal.copy_access_headers_from(&original);
+
+        assert!(!internal.headers().contains(KnownHeader::Connection));
+        assert!(!internal.headers().contains("X-Hop"));
+        assert!(!internal.headers().contains("X-Second-Hop"));
+        assert_eq!(
+            internal.headers().get_str("X-End-To-End").as_deref(),
+            Some("keep")
+        );
+        assert!(internal.headers().contains(KnownHeader::Authorization));
+    }
+
+    #[test]
+    fn connection_facts_survive_an_internal_request_rebuild() {
+        let peer: SocketAddr = "203.0.113.9:41000".parse().unwrap();
+        let mut original = Request::get("/original");
+        original.set_remote_addr(peer);
+        original.extensions_mut().insert(PeerInfo {
+            addr: peer,
+            trust_proxy: false,
+        });
+        original.extensions_mut().insert(ProxyProtocolPeer(true));
+        original.extensions_mut().insert(TlsEstablished(true));
+        original.extensions_mut().insert(TrustedProxyHop);
+
+        let facts = original.connection_facts();
+        let mut internal = Request::get("/internal");
+        internal.apply_connection_facts(&facts);
+
+        assert_eq!(internal.remote_addr(), Some(peer));
+        assert_eq!(internal.peer_ip(), Some(peer.ip()));
+        assert_eq!(
+            internal.extensions().get::<PeerInfo>().map(|p| p.addr),
+            Some(peer)
+        );
+        assert!(internal.extensions().contains::<ProxyProtocolPeer>());
+        assert!(internal.is_secure(), "TLS 事实必须参与缓存键/安全判定");
+        assert!(internal.extensions().contains::<TrustedProxyHop>());
     }
 }

@@ -7,21 +7,28 @@ on:
     tags: ["sdk-v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   cpp-headers:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Validate SDK tag
+        shell: bash
+        run: |
+          case "$GITHUB_REF_NAME" in
+            sdk-v[0-9A-Za-z._-]*) ;;
+            *) echo "invalid SDK tag: $GITHUB_REF_NAME" >&2; exit 1 ;;
+          esac
       - name: Package C++ header-only client
         shell: bash
         run: |
           mkdir -p pkg
           cp -r clients/cpp/include pkg/
           cp clients/cpp/README.md clients/cpp/LICENSE pkg/ 2>/dev/null || true
-          zip -r "xorevia-cpp-${{ github.ref_name }}.zip" pkg
-      - uses: actions/upload-artifact@v4
+          zip -r "xorevia-cpp-${GITHUB_REF_NAME}.zip" pkg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-cpp-headers
           path: xorevia-cpp-*.zip
@@ -29,8 +36,10 @@ jobs:
   publish-release:
     needs: [cpp-headers]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
           path: dist
@@ -39,7 +48,7 @@ jobs:
         run: |
           cd dist
           sha256sum *.zip > xorevia-checksums-sha256.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/*.zip

@@ -46,7 +46,7 @@ use tokio::sync::Notify;
 
 mod disk;
 
-use xorevia_core::context::BoxFuture;
+use xorevia_core::context::{BoxFuture, ConnectionFacts};
 use xorevia_core::http::headers::KnownHeader;
 use xorevia_core::http::{Body, HeaderMap, Method, Request, Response, StatusCode, Version};
 use xorevia_middleware::{Middleware, Next};
@@ -407,6 +407,9 @@ struct SlicePlan {
     sub_target: String,
     /// 逐片回源用的请求头模板（已剔除 `Range` 头）。
     sub_headers: HeaderMap,
+    /// 原请求的连接事实：逐片重建请求时必须保留，否则 TLS 缓存键会退回 http，
+    /// 下游 ACL / RealIp / 代理转发也会丢失客户端身份（13 C-233）。
+    connection: ConnectionFacts,
     /// 是否 open-ended（用于"16 片全满 → 透传"判定）。
     open_ended: bool,
 }
@@ -481,8 +484,11 @@ fn content_range_total(headers: &HeaderMap) -> Option<u64> {
 fn slice_sub_request(plan: &SlicePlan, start: u64, end: u64) -> Request {
     let mut headers = plan.sub_headers.clone();
     headers.insert(KnownHeader::Range, format!("bytes={start}-{end}"));
-    Request::build(Method::Get, &plan.sub_target, headers, Body::Empty)
-        .unwrap_or_else(|| Request::get(&plan.sub_target))
+    let mut req = Request::build(Method::Get, &plan.sub_target, headers, Body::Empty)
+        .unwrap_or_else(|| Request::get(&plan.sub_target));
+    // 重建请求会得到空扩展；连接事实必须显式恢复。
+    req.apply_connection_facts(&plan.connection);
+    req
 }
 
 /// `ProxyCache` 的可配置项（内部用；builder 逐项设置）。
@@ -601,7 +607,16 @@ impl CacheKey {
     ///
     /// 取不到的变量渲染成空串（nginx 同口径）。
     pub fn render(&self, req: &Request) -> String {
-        let facts = facts_of(req);
+        self.render_with_method_override(req, None)
+    }
+
+    /// PURGE 推导 GET 条目时，连模板里显式使用的 `$request_method` 也要按
+    /// GET 渲染；`None` 表示完全保留真实请求方法（包括 HEAD）。
+    fn render_with_method_override(&self, req: &Request, method: Option<&str>) -> String {
+        let mut facts = facts_of(req);
+        if let Some(method) = method {
+            facts.method = method.to_string();
+        }
         // 头部变量（`$http_*`）从请求头快照里取，其余走内置变量。
         self.template.render(&facts, &|r| match r {
             xorevia_vars::Ref::Header { name, sent: false } => facts
@@ -1228,9 +1243,10 @@ impl ProxyCache {
     }
 
     fn base_key(&self, req: &Request) -> String {
-        // `proxy_cache_key`：自定义键优先。
-        if let Some(custom) = &self.inner.cfg.cache_key {
-            return custom.render(req);
+        // `proxy_cache_key`：自定义键优先。写方法的请求体维度仍必须附加，
+        // 否则 `$scheme$host$uri` 这类常见配置会让不同 POST 共用同一响应。
+        if self.inner.cfg.cache_key.is_some() {
+            return self.render_custom_key(req, None);
         }
         // 默认键（nginx 的 `$scheme$proxy_host$request_uri` 在单上游场景下的等价物）：
         // 协议 + Host + 完整请求目标，再按排序后的请求头做变体区分。
@@ -1247,6 +1263,45 @@ impl ProxyCache {
         self.assemble_key(req, headers, None)
     }
 
+    /// 自定义模板与安全后缀的唯一拼接入口，保证读写和 PURGE 不各算一套。
+    /// `method_override` 仅用于把 PURGE 还原成它要清除的 GET 条目。
+    fn render_custom_key(&self, req: &Request, method_override: Option<&str>) -> String {
+        let custom = self
+            .inner
+            .cfg
+            .cache_key
+            .as_ref()
+            .expect("调用前已确认自定义键存在");
+        let mut key = custom.render_with_method_override(req, method_override);
+        if self
+            .inner
+            .cfg
+            .methods
+            .iter()
+            .any(|m| !matches!(m, CacheMethod::Get | CacheMethod::Head))
+        {
+            let method = method_override.unwrap_or_else(|| {
+                if *req.method() == Method::Head {
+                    "GET"
+                } else {
+                    req.method().as_str()
+                }
+            });
+            // GET/HEAD 沿用历史键，避免仅因开启写缓存就把全部热条目判为冷；
+            // 只有非只读方法需要新增隔离维度。
+            if !matches!(method, "GET" | "HEAD") {
+                key.push_str("\0method=");
+                key.push_str(method);
+            }
+        }
+        // PURGE 没有原请求体，只能定位 GET 条目；写方法条目的清除仍由各自
+        // 方法名精确区分，不能用 PURGE 的空 body 摘要去猜测。
+        if method_override.is_none() && self.body_participates_in_key(req) {
+            append_body_fingerprint(&mut key, req);
+        }
+        key
+    }
+
     /// `PURGE` 的键推导：默认键含请求头，而触发用的 cookie/头本身会改变键。
     ///
     /// nginx 的 `proxy_cache_purge` 用**与 GET 相同**的 `proxy_cache_key`；按默认键
@@ -1255,8 +1310,10 @@ impl ProxyCache {
     /// 或剔除触发用的那一个请求头，其余完全按默认键口径。自定义 `proxy_cache_key`
     /// 仍按模板原样渲染——那是配置作者显式声明的事实，不做猜测性改写。
     fn purge_key(&self, req: &Request, rule: &CacheRule) -> String {
-        if let Some(custom) = &self.inner.cfg.cache_key {
-            return custom.render(req);
+        if self.inner.cfg.cache_key.is_some() {
+            // PURGE 推导 GET 键；自定义模板也必须经过与写入相同的方法后缀，
+            // 否则启用写方法后 purge 会算出一个永远不存在的键。
+            return self.render_custom_key(req, Some("GET"));
         }
         let mut headers: Vec<(String, String)> = Vec::new();
         for (name, value) in req.headers().iter() {
@@ -1320,6 +1377,11 @@ impl ProxyCache {
             });
             key.push_str("\0method=");
             key.push_str(method);
+            // 方法进键还不够：POST/PUT/PATCH 的语义通常由 body 决定。
+            // 只对非只读方法附加，避免改变既有 GET 条目/磁盘键。
+            if method_override.is_none() && !matches!(req.method(), Method::Get | Method::Head) {
+                append_body_fingerprint(&mut key, req);
+            }
         }
         headers.sort();
         for (name, value) in headers {
@@ -1331,19 +1393,41 @@ impl ProxyCache {
         key
     }
 
+    /// 当前配置是否要求把请求体纳入键。
+    fn body_participates_in_key(&self, req: &Request) -> bool {
+        self.inner
+            .cfg
+            .methods
+            .iter()
+            .any(|m| !matches!(m, CacheMethod::Get | CacheMethod::Head))
+            && !matches!(req.method(), Method::Get | Method::Head)
+    }
+
     /// 构造"剔除 `Range` 头与 start 参数"的请求副本。
     ///
     /// 切片基础键（`base_key`）与逐片回源 target 都基于它，才能做到"不同 Range /
     /// 不同 start 值共用同一组分片"，又不把 `Range` 头或 start 参数编进键里造成碎片化。
     fn canonical_slice_request(&self, req: &Request) -> Request {
         let mut headers = req.headers().clone();
-        headers.remove(KnownHeader::Range);
+        // 重复 Range 也必须全部剔除；否则首行删掉后另一行仍参与上游回源，
+        // 同一个切片基础键可能对应不同的实体字节范围。
+        headers.remove_all(KnownHeader::Range);
         let target = match &self.inner.cfg.slice_start_arg {
             Some(arg) => strip_query_arg(req.uri().path(), req.uri().query(), arg),
             None => req.uri().path_and_query(),
         };
-        Request::build(req.method().clone(), &target, headers, Body::Empty)
-            .unwrap_or_else(|| Request::get(&target))
+        // 保留已物化的请求体（Bytes clone 只增加引用计数）：POST 分片键也
+        // 必须含 body 摘要。流式/文件体不会进入分片缓存（入口已绕过）。
+        let body = match req.body() {
+            Body::Fixed(bytes) => Body::Fixed(bytes.clone()),
+            _ => Body::Empty,
+        };
+        let mut canonical = Request::build(req.method().clone(), &target, headers, body)
+            .unwrap_or_else(|| Request::get(&target));
+        // 规范化副本参与 `base_key` 与回源；若丢掉 TLS 事实，HTTPS 分片会
+        // 按 http 计算缓存键，和同 Host/URI 的明文分片串味。
+        canonical.inherit_connection_facts_from(req);
+        canonical
     }
 
     /// 判定本次请求是否走切片路径，并推导分片计划；`None` = 透传到普通缓存路径。
@@ -1404,6 +1488,7 @@ impl ProxyCache {
             base,
             sub_target: canonical.uri().path_and_query(),
             sub_headers: canonical.headers().clone(),
+            connection: req.connection_facts(),
             open_ended: client_end.is_none(),
         })
     }
@@ -1417,20 +1502,17 @@ impl ProxyCache {
     /// 让分片常驻内存才能让 `purge` 可靠地删掉"基础键 + 同前缀切片键"。
     /// 调用点保证 HEAD 请求不会走到这里（HEAD 只读不写，见 `handle_slice`）。
     fn insert_slice_piece(&self, key: &str, resp: &Response) {
+        // 与 insert() 同口径：自定义 key 模板没有把全部请求头编进键，
+        // 带 Vary 的分片必须放弃写入。否则同 URI/Range 但不同
+        // Accept-Encoding 的请求会共用一条记录，而 build_partial 还会
+        // 丢掉 Content-Encoding —— 静默的变体串包。
+        if self.inner.cfg.cache_key.is_some() && resp.headers().get(KnownHeader::Vary).is_some() {
+            return;
+        }
         if resp.headers().get(KnownHeader::SetCookie).is_some() {
             return;
         }
-        if let Some(cc) = resp.headers().get(KnownHeader::CacheControl) {
-            let cc = String::from_utf8_lossy(cc).to_ascii_lowercase();
-            if cc.contains("no-store") || cc.contains("private") || cc.contains("no-cache") {
-                return;
-            }
-        }
-        if resp
-            .headers()
-            .get(KnownHeader::Vary)
-            .is_some_and(|v| String::from_utf8_lossy(v).trim() == "*")
-        {
+        if response_forbids_caching(resp) || response_vary_star(resp) {
             return;
         }
         let Some(body) = resp.body().as_bytes() else {
@@ -1764,17 +1846,7 @@ impl ProxyCache {
         if resp.headers().get(KnownHeader::SetCookie).is_some() {
             return;
         }
-        if let Some(cc) = resp.headers().get(KnownHeader::CacheControl) {
-            let cc = String::from_utf8_lossy(cc).to_ascii_lowercase();
-            if cc.contains("no-store") || cc.contains("private") || cc.contains("no-cache") {
-                return;
-            }
-        }
-        if resp
-            .headers()
-            .get(KnownHeader::Vary)
-            .is_some_and(|v| String::from_utf8_lossy(v).trim() == "*")
-        {
+        if response_forbids_caching(resp) || response_vary_star(resp) {
             return;
         }
         // 自定义 `proxy_cache_key` 下的 Vary 盲区：默认键（`assemble_key`）已把
@@ -1904,9 +1976,56 @@ fn parse_size(spec: &str) -> Result<u64, CacheError> {
         .ok_or_else(|| CacheError(format!("容量 {spec:?} 溢出")))
 }
 
+/// 把请求体摘要追加到缓存键。框架入口通常已把请求体物化为 `Body::Fixed`；
+/// 流式/文件体无法安全地在不消费请求的情况下重放，用明确的不可缓存标记，
+/// 由调用方绕过缓存，绝不能把它们当成空 body 造成跨请求串味。
+fn append_body_fingerprint(key: &mut String, req: &Request) {
+    use std::fmt::Write as _;
+    key.push_str("\0body-sha256=");
+    match req.body().as_bytes() {
+        Some(bytes) => {
+            let digest = xorevia_basic_auth::sha256(bytes);
+            for b in digest {
+                let _ = write!(key, "{b:02x}");
+            }
+        }
+        None => key.push_str("unavailable-not-cacheable"),
+    }
+}
+
+/// 任一同名 `Cache-Control` 行禁止缓存，都必须跳过存储；不能只看第一行。
+fn response_forbids_caching(resp: &Response) -> bool {
+    resp.headers()
+        .get_all(KnownHeader::CacheControl)
+        .iter()
+        .any(|value| {
+            let cc = String::from_utf8_lossy(value).to_ascii_lowercase();
+            cc.contains("no-store") || cc.contains("private") || cc.contains("no-cache")
+        })
+}
+
+/// 任一 `Vary` 字段中的 `*` 都禁止缓存；它可以与其它值以逗号共存。
+fn response_vary_star(resp: &Response) -> bool {
+    resp.headers().get_all(KnownHeader::Vary).iter().any(|v| {
+        String::from_utf8_lossy(v)
+            .split(',')
+            .any(|token| token.trim() == "*")
+    })
+}
+
 fn cache_ttl(resp: &Response) -> Option<Duration> {
-    let cc = resp.headers().get(KnownHeader::CacheControl)?;
-    for token in String::from_utf8_lossy(cc).split(',') {
+    let cc_values: Vec<&[u8]> = resp.headers().get_all(KnownHeader::CacheControl);
+    if cc_values.is_empty() {
+        return None;
+    }
+    // 同名多行是彼此独立的指令字段；任何一行给出 max-age 都参与 TTL 判定，
+    // 而安全判定在 `insert` 中对全部值执行。
+    let cc = cc_values
+        .iter()
+        .map(|v| String::from_utf8_lossy(v).to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(", ");
+    for token in cc.split(',') {
         if let Some(v) = token.trim().strip_prefix("max-age=")
             && let Ok(secs) = v.trim().parse::<u64>()
         {
@@ -1950,6 +2069,11 @@ where
             if !method_allowed || !this.scope_matches(&req) {
                 return next.run(req).await;
             }
+            // 写方法的请求体必须能物化进键；流式/文件体无法在不消费请求的
+            // 情况下安全重放，直接透传，不能用 "unavailable" 合并不同请求。
+            if this.body_participates_in_key(&req) && req.body().as_bytes().is_none() {
+                return next.run(req).await;
+            }
             // HEAD 只读不写：HEAD 与 GET 在默认（仅读方法可缓存）配置下共键；若把
             // HEAD 的回源结果（空报体 + 上游声明的 `Content-Length`）写进缓存，
             // 同键的后续 GET 会全部命中这条空条目——内核编码器按实际报体把
@@ -1969,8 +2093,9 @@ where
 
             if req
                 .headers()
-                .get(KnownHeader::CacheControl)
-                .is_some_and(|value| {
+                .get_all(KnownHeader::CacheControl)
+                .iter()
+                .any(|value| {
                     let value = String::from_utf8_lossy(value).to_ascii_lowercase();
                     value.contains("no-cache") || value.contains("no-store")
                 })
@@ -2127,6 +2252,50 @@ mod tests {
         assert_eq!(super::facts_of(&tls).scheme, "https", "TLS 端点必须是 https");
         assert_eq!(super::scheme_of(&plain), "http");
         assert_eq!(super::scheme_of(&tls), "https");
+    }
+
+    /// 13 C-233：slice 规范化与逐片重建请求不能丢掉连接事实。
+    /// 否则 HTTPS 分片按 http 键存储，且回源链看不到真实 PeerInfo。
+    #[tokio::test]
+    async fn slice_rebuild_preserves_tls_and_peer_facts() {
+        use xorevia_core::context::{PeerInfo, TlsEstablished};
+        use xorevia_core::http::Method;
+
+        let peer: std::net::SocketAddr = "203.0.113.9:41000".parse().unwrap();
+        let mut req = Request::build(
+            Method::Get,
+            "/movie?start=0",
+            HeaderMap::new(),
+            Body::Empty,
+        )
+        .unwrap();
+        req.headers_mut()
+            .insert(KnownHeader::Range, "bytes=0-7");
+        req.set_remote_addr(peer);
+        req.extensions_mut().insert(PeerInfo {
+            addr: peer,
+            trust_proxy: false,
+        });
+        req.extensions_mut().insert(TlsEstablished(true));
+
+        let cache = ProxyCache::new(1024 * 1024)
+            .slice("4")
+            .expect("slice 大小");
+        let plan = cache.slice_plan(&req).expect("单段 Range 必须进入切片");
+        assert!(
+            plan.base.starts_with("https\0"),
+            "切片基础键必须保留 TLS 协议维度: {:?}",
+            plan.base.split('\0').take(2).collect::<Vec<_>>()
+        );
+
+        let sub = slice_sub_request(&plan, 0, 3);
+        assert!(sub.is_secure(), "逐片回源请求必须保留 TLS 事实");
+        assert_eq!(
+            sub.extensions().get::<PeerInfo>().map(|p| p.addr),
+            Some(peer),
+            "逐片回源请求必须保留 PeerInfo，供下游 ACL/代理使用"
+        );
+        assert_eq!(sub.headers().get(KnownHeader::Range), Some(&b"bytes=0-3"[..]));
     }
 
     /// 13 C-185：条目记账必须包含**键**的长度——默认键把全部请求头编进去，
@@ -2626,6 +2795,30 @@ mod tests {
         assert_eq!(second.headers().get("x-cache"), Some(b"MISS".as_slice()));
     }
 
+    /// 分片写入必须和普通写入共用"自定义键 + Vary 不写"的闸门，
+    /// 否则按 `$request_uri` 建键时不同 Accept-Encoding 的分片会串包。
+    #[test]
+    fn slice_piece_with_custom_key_and_vary_is_not_stored() {
+        use xorevia_core::http::{Response, StatusCode};
+        let vary = |status: StatusCode| {
+            let mut resp = Response::builder().status(status).body("payload");
+            resp.headers_mut().insert(
+                xorevia_core::http::headers::KnownHeader::Vary,
+                "Accept-Encoding",
+            );
+            resp
+        };
+        let cache = ProxyCache::new(1024 * 1024)
+            .cache_key("$scheme$host$uri")
+            .expect("应当解析");
+        cache.insert_slice_piece("key", &vary(StatusCode::PARTIAL_CONTENT));
+        assert_eq!(cache.entry_count(), 0, "自定义键 + Vary 的分片不得入缓存");
+
+        let default_cache = ProxyCache::new(1024 * 1024);
+        default_cache.insert_slice_piece("key", &vary(StatusCode::PARTIAL_CONTENT));
+        assert_eq!(default_cache.entry_count(), 1, "默认键的分片行为不变");
+    }
+
     /// 带 `Vary: Accept-Encoding` 的响应（每次新建——`Response` 不可 Clone）。
     fn vary_response() -> Response {
         let mut resp = response("hello");
@@ -2725,6 +2918,122 @@ mod tests {
         assert_eq!(first.headers().get("x-cache"), Some(b"MISS".as_slice()));
         let second = run(cache.clone(), "/x").await;
         assert_eq!(second.headers().get("x-cache"), Some(b"HIT".as_slice()));
+    }
+
+    #[test]
+    fn write_cache_key_distinguishes_request_bodies_without_storing_plaintext() {
+        let cache = ProxyCache::new(1024)
+            .cache_methods("GET POST")
+            .expect("合法方法集合");
+        let make = |body: &[u8]| {
+            Request::build(
+                Method::Post,
+                "/item",
+                HeaderMap::new(),
+                Body::fixed(body.to_vec()),
+            )
+            .expect("POST 请求")
+        };
+        let a = make(b"user=alice&amount=1");
+        let b = make(b"user=bob&amount=1");
+        let ka = cache.base_key(&a);
+        let kb = cache.base_key(&b);
+        assert_ne!(ka, kb, "不同请求体绝不能共用缓存条目");
+        assert!(!ka.contains("alice") && !ka.contains("amount=1"));
+        assert_eq!(ka, cache.base_key(&make(b"user=alice&amount=1")));
+
+        let slice_a = cache.canonical_slice_request(&a);
+        let slice_b = cache.canonical_slice_request(&b);
+        assert_ne!(
+            cache.base_key(&slice_a),
+            cache.base_key(&slice_b),
+            "分片规范化不得丢掉 POST body 维度"
+        );
+
+        let custom = cache
+            .cache_key("$scheme$host$uri")
+            .expect("自定义键应有效");
+        assert_ne!(custom.base_key(&a), custom.base_key(&b));
+    }
+
+    #[test]
+    fn custom_key_keeps_method_isolation_and_purge_targets_get() {
+        let cache = ProxyCache::new(1024)
+            .cache_methods("GET HEAD DELETE")
+            .expect("合法方法集合")
+            .cache_key("$scheme$host$uri")
+            .expect("自定义键应有效");
+        let request = |method: Method| {
+            Request::build(method, "/item", HeaderMap::new(), Body::Empty).expect("请求")
+        };
+        let get = request(Method::Get);
+        let delete = request(Method::Delete);
+        let get_key = cache.base_key(&get);
+        assert_ne!(get_key, cache.base_key(&delete));
+        let purge = request(Method::Extension("PURGE".into()));
+        assert_eq!(
+            cache.purge_key(&purge, &CacheRule::header_non_empty("x-purge")),
+            get_key
+        );
+
+        // 模板显式读取 `$request_method` 时，PURGE 也必须还原成 GET。
+        let with_method = ProxyCache::new(1024)
+            .cache_methods("GET HEAD DELETE")
+            .expect("合法方法集合")
+            .cache_key("$request_method$uri")
+            .expect("自定义键应有效");
+        let get_key = with_method.base_key(&get);
+        assert!(get_key.starts_with("GET/item"));
+        assert_eq!(
+            with_method.purge_key(&purge, &CacheRule::header_non_empty("x-purge")),
+            get_key
+        );
+    }
+
+    #[tokio::test]
+    async fn second_request_cache_control_line_still_bypasses_and_revalidates() {
+        for forbidden in ["no-store", "no-cache"] {
+            let cache = ProxyCache::new(1024 * 1024);
+            let chain = vec![cache.layer::<()>()];
+            let first = Next::new(&chain, &(), &Fixed(response("hello")))
+                .run(Request::get("/cc"))
+                .await;
+            assert_eq!(first.headers().get("x-cache"), Some(b"MISS".as_slice()));
+
+            let mut headers = HeaderMap::new();
+            headers.append(KnownHeader::CacheControl, "max-age=60");
+            headers.append(KnownHeader::CacheControl, forbidden);
+            let req = Request::build(Method::Get, "/cc", headers, Body::Empty).unwrap();
+            let resp = Next::new(&chain, &(), &Fixed(response("hello")))
+                .run(req)
+                .await;
+            assert_eq!(resp.headers().get("x-cache"), Some(b"BYPASS".as_slice()));
+        }
+    }
+
+    #[test]
+    fn response_max_age_directive_name_is_ascii_case_insensitive() {
+        let mut resp = response("x");
+        resp.headers_mut()
+            .append(KnownHeader::CacheControl, "MAX-AGE=0");
+        assert_eq!(cache_ttl(&resp), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn duplicate_cache_control_and_vary_values_are_fail_closed() {
+        let mut forbidden = response("x");
+        forbidden
+            .headers_mut()
+            .append(KnownHeader::CacheControl, "max-age=60");
+        forbidden
+            .headers_mut()
+            .append(KnownHeader::CacheControl, "private");
+        assert!(response_forbids_caching(&forbidden));
+
+        let mut vary = response("x");
+        vary.headers_mut().append(KnownHeader::Vary, "accept-encoding");
+        vary.headers_mut().append(KnownHeader::Vary, "cookie, *");
+        assert!(response_vary_star(&vary));
     }
 
     #[test]

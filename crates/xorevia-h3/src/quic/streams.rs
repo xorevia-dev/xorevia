@@ -201,6 +201,11 @@ impl SendStream {
     }
 }
 
+/// 单条接收流暂存乱序段的条目上限。1 字节的稀疏 STREAM 帧可以在 offset
+/// 1,2,3,… 上堆出数万个条目而流控窗口从不推进（偏移 0 始终没到）；
+/// 与 CRYPTO 的 pending 表同口径封顶，超限按 FLOW_CONTROL_ERROR 关连接。
+const MAX_PENDING_ENTRIES: usize = 4096;
+
 /// 接收流：按偏移重组，并用"已确认字节数"驱动连接级/流级流控。
 #[derive(Debug)]
 pub struct RecvStream {
@@ -279,6 +284,15 @@ impl RecvStream {
             && existing.len() >= bytes.len()
         {
             return Ok(0);
+        }
+        // 上限是为了防止永不填补的空洞堆条目；同偏移重传和恰好接上连续区的段
+        // 不会增加永久空洞，必须放行。尤其 offset 0 到达时会连带推进整段 pending，
+        // 若在满表时误杀它，合法的乱序数据反而会导致连接关闭。
+        if !self.pending.contains_key(&start)
+            && start != self.next_offset
+            && self.pending.len() >= MAX_PENDING_ENTRIES
+        {
+            return Err(StreamError::FlowControl);
         }
         let before = self.pending_len();
         let old_total = self.next_offset + before as u64;
@@ -376,6 +390,33 @@ impl std::error::Error for StreamError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_out_of_order_segments_are_bounded() {
+        let mut s = RecvStream::new(StreamId::new(Side::Client, Dir::Bidi, 0), 1_000_000);
+        // offset 0 始终不到达：窗口不会推进，但 1 字节的稀疏段仍会建条目。
+        for offset in 1..=MAX_PENDING_ENTRIES as u64 {
+            s.receive(offset, b"x", false).expect("上限内应接受");
+        }
+        assert!(matches!(
+            s.receive(MAX_PENDING_ENTRIES as u64 + 1, b"x", false),
+            Err(StreamError::FlowControl)
+        ));
+    }
+
+    #[test]
+    fn full_pending_table_still_accepts_the_gap_filling_offset_zero() {
+        let mut s = RecvStream::new(StreamId::new(Side::Client, Dir::Bidi, 0), 1_000_000);
+        for offset in 1..=MAX_PENDING_ENTRIES as u64 {
+            s.receive(offset, b"x", false).expect("先填满空洞表");
+        }
+        // 这一段会把全部连续空洞接上；满表不能成为拒绝它的理由。
+        s.receive(0, b"x", false)
+            .expect("补洞段即使到达时表已满也必须接受");
+        assert_eq!(s.next_offset, MAX_PENDING_ENTRIES as u64 + 1);
+        assert!(s.pending.is_empty());
+        assert_eq!(s.take().len(), MAX_PENDING_ENTRIES + 1);
+    }
 
     #[test]
     fn stream_id_bit_layout() {

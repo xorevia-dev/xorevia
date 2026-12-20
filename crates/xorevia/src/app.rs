@@ -731,11 +731,12 @@ impl<S: Clone + Send + Sync + 'static> Endpoint<S> for RouteEndpoint<S> {
                 }
             }
             Dispatch::NoMatch => {
-                // 未匹配：业务可用 fallback（静态引擎）接管，此处仅处理真正无兜底的情况
-                let resp = AppError::NotFoundMsg(format!(
-                    "未匹配路由：{} {}",
-                    method,
-                    req.uri().path_and_query()
+                // 未匹配：业务可用 fallback（静态引擎）接管，此处仅处理真正无兜底的情况。
+                // 消息走语言包模板：源码里写死中文会让默认英文构建返回中文 404。
+                let path = req.uri().path_and_query();
+                let resp = AppError::NotFoundMsg(crate::i18n::translate_with(
+                    "error.route_not_found",
+                    &[("method", method.as_str()), ("path", &path)],
                 ))
                 .into_response();
                 std::boxed::Box::pin(async move { resp })
@@ -788,7 +789,9 @@ impl<S: Clone + Send + Sync + 'static> Dispatcher for App<S> {
             // 错误页包住最终派发器：错误页目标走同一个 Host/路由语义
             #[cfg(feature = "error-page")]
             if let Some(pages) = error_pages {
-                ep = (*pages).clone().wrap(ep);
+                ep = (*pages)
+                    .clone()
+                    .wrap(core.middlewares.clone(), ep);
             }
             Next::new(core.middlewares.slice(), &core.state, ep.as_ref())
                 .run(req)
@@ -827,9 +830,11 @@ struct TryFilesFallbackEndpoint<S: Clone + Send + Sync + 'static> {
 #[cfg(feature = "static-engine")]
 impl<S: Clone + Send + Sync + 'static> Endpoint<S> for TryFilesFallbackEndpoint<S> {
     fn call<'a>(&'a self, req: Request, state: &'a S) -> BoxFuture<'a, Response> {
-        // 请求会被 `inner` 消费，内部跳转需要的少量事实先取走
+        // 请求会被 `inner` 消费，内部跳转需要的少量事实先取走。
+        // 连接事实在此时快照；后续每一跳都从同一份原始事实恢复。
         let host = req.host().map(|h| h.to_string());
-        let remote = req.remote_addr();
+        let connection = req.connection_facts();
+        let access_headers = req.headers().clone();
         let mut hops = req.extensions().get::<TryFilesHops>().map_or(0, |h| h.0);
         let inner = Arc::clone(&self.inner);
         let middlewares = Arc::clone(&self.middlewares);
@@ -853,9 +858,8 @@ impl<S: Clone + Send + Sync + 'static> Endpoint<S> for TryFilesFallbackEndpoint<
                 next.extensions_mut()
                     .insert(crate::context::InternalRedirect);
                 next.extensions_mut().insert(TryFilesHops(hops));
-                if let Some(remote) = remote {
-                    next.set_remote_addr(remote);
-                }
+                next.apply_connection_facts(&connection);
+                next.copy_access_headers(&access_headers);
                 if let Some(host) = host.as_deref() {
                     next.headers_mut().insert(KnownHeader::Host, host);
                 }

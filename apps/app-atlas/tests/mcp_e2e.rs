@@ -32,6 +32,9 @@ impl Srv {
             panel_db: Some(
                 std::env::temp_dir().join(format!("xorevia-atlas-mcp-{}.db", std::process::id())),
             ),
+            panel_setup_token: xorevia_app_shared::SecretToken::new(Some(
+                "atlas-panel-setup-token".into(),
+            )),
             ..xorevia_app_shared::AssemblyConfig::default()
         };
         let app = xorevia_app_shared::build_with(

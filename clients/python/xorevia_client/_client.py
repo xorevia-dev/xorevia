@@ -53,10 +53,21 @@ __all__ = [
     "__version__",
 ]
 
-__version__ = "0.0.1-alpha.1"
+__version__ = "0.0.1-alpha.3"
 
 #: The default server address, matching ``xorevia_app_shared::LISTEN_ADDR``.
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+
+#: Same 64 MiB read cap the C++ SDK applies: a hostile endpoint cannot stream
+#: unlimited bytes into the caller within the request timeout window.
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
+def _read_capped(stream: Any) -> bytes:
+    data = stream.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise XoreviaConnectionError(f"response exceeds {MAX_RESPONSE_BYTES} bytes")
+    return data
 
 #: Only these schemes may reach the network (see the module docstring).
 _ALLOWED_SCHEMES = ("http", "https")
@@ -112,12 +123,29 @@ def _reject_control_chars(value: str, what: str) -> None:
         raise XoreviaConnectionError(f"control character in {what} (header injection)")
 
 
+def _redact_url(url: str) -> str:
+    """删除 userinfo，避免异常/日志泄露 URL 中的密码或 token。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.username is None and parts.password is None:
+            return url
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        if parts.port is not None:
+            host = f"{host}:{parts.port}"
+        netloc = f"***@{host}"
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        return "<malformed URL>"
+
+
 def _check_scheme(url: str) -> None:
     """Reject anything that is not http/https before a socket is opened."""
     try:
         scheme = urllib.parse.urlsplit(url).scheme.lower()
     except ValueError:
-        raise XoreviaConnectionError(f"malformed URL: {url}") from None
+        raise XoreviaConnectionError("malformed URL: <redacted>") from None
     if scheme not in _ALLOWED_SCHEMES:
         raise XoreviaConnectionError(
             f"refusing to request {scheme or '<no scheme>'}:// URL; "
@@ -162,9 +190,9 @@ class _Transport:
         req = urllib.request.Request(url, data=data, headers=merged, method=method)
         try:
             with _OPENER.open(req, timeout=timeout or self.timeout) as resp:
-                return self._decode(resp.read(), text_ok=True)
+                return self._decode(_read_capped(resp), text_ok=True)
         except urllib.error.HTTPError as err:
-            parsed = self._decode(err.read(), text_ok=False)
+            parsed = self._decode(_read_capped(err), text_ok=False)
             code, message = "", ""
             if isinstance(parsed, dict):
                 code = str(parsed.get("error") or "")
@@ -172,7 +200,7 @@ class _Transport:
             raise XoreviaError(err.code, code, message, dict(err.headers or {}), parsed) from None
         except (urllib.error.URLError, socket.timeout, TimeoutError) as err:
             reason = getattr(err, "reason", err)
-            raise XoreviaConnectionError(f"request to {url} failed: {reason}") from err
+            raise XoreviaConnectionError(f"request to {_redact_url(url)} failed: {reason}") from err
 
     @staticmethod
     def _origin(url: str) -> tuple[str, str, int]:
@@ -210,8 +238,8 @@ class _Transport:
         # 等请求头一并送出去（SSRF + 凭据外泄）。与 Node/Go SDK 同一口径。
         if self._origin(url) != self._origin(self.base_url):
             raise XoreviaConnectionError(
-                f"refusing URL outside configured origin: {url}: "
-                f"client is bound to {self.base_url}"
+                f"refusing URL outside configured origin: {_redact_url(url)}: "
+                f"client is bound to {_redact_url(self.base_url)}"
             )
         # userinfo 不改变 origin，但 urllib 会把 user@ 当成连接主机的一部分，
         # 同 origin 的 `http://user@host/x` 过闸门后仍连不通。明确拒绝而不是
@@ -219,9 +247,9 @@ class _Transport:
         try:
             parsed = urllib.parse.urlsplit(url)
         except ValueError:
-            raise XoreviaConnectionError(f"malformed URL: {url}") from None
+            raise XoreviaConnectionError(f"malformed URL: {_redact_url(url)}") from None
         if parsed.username is not None or parsed.password is not None:
-            raise XoreviaConnectionError(f"refusing URL with userinfo: {url}")
+            raise XoreviaConnectionError(f"refusing URL with userinfo: {_redact_url(url)}")
         if query:
             pruned = {k: v for k, v in query.items() if v is not None}
             if pruned:

@@ -14,7 +14,6 @@
  * 工具型应用的可用性优先级高于"符合网页习惯"。
  */
 
-import { useState } from "react"
 import { cn } from "@/lib/utils"
 import { useI18n } from "@/components/locale-provider"
 

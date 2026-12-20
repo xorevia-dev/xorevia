@@ -219,11 +219,19 @@ impl ErrorPages {
     ///
     /// 为什么没有"纯中间件"版本：中间件的 `Next` 走到 endpoint 就消费完请求，
     /// 无法从头再派发；塞一个永远返回 `None` 的 fetch 只会得到假开关。
-    pub fn wrap<S>(self, inner: Arc<dyn Endpoint<S>>) -> Arc<dyn Endpoint<S>>
+    pub fn wrap<S>(
+        self,
+        middlewares: Arc<xorevia_middleware::Middlewares<S>>,
+        inner: Arc<dyn Endpoint<S>>,
+    ) -> Arc<dyn Endpoint<S>>
     where
         S: Clone + Send + Sync + 'static,
     {
-        Arc::new(ErrorPageEndpoint { pages: self, inner })
+        Arc::new(ErrorPageEndpoint {
+            pages: self,
+            middlewares,
+            inner,
+        })
     }
 }
 
@@ -231,11 +239,16 @@ impl ErrorPages {
 #[derive(Debug)]
 pub struct ErrorPageMarker;
 
+/// 内部错误页请求标记：防止重新进入错误页改写形成递归。
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorPageDispatch;
+
 struct ErrorPageEndpoint<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     pages: ErrorPages,
+    middlewares: Arc<xorevia_middleware::Middlewares<S>>,
     inner: Arc<dyn Endpoint<S>>,
 }
 
@@ -243,10 +256,14 @@ impl<S: Clone + Send + Sync + 'static> Endpoint<S> for ErrorPageEndpoint<S> {
     fn call<'a>(&'a self, req: Request, state: &'a S) -> BoxFuture<'a, Response> {
         let pages = self.pages.clone();
         let inner = Arc::clone(&self.inner);
-        // 请求会被 inner 消费，派发错误页所需的少量事实先取走
+        let middlewares = Arc::clone(&self.middlewares);
+        // 请求会被 inner 消费，派发错误页所需的少量事实先取走。
+        // 连接事实必须在此时快照，不能等 `inner.call(req)` 之后再读。
         let host = req.host().map(|h| h.to_string());
-        let remote = req.remote_addr();
+        let connection = req.connection_facts();
+        let access_headers = req.headers().clone();
         std::boxed::Box::pin(async move {
+            let original_dispatch = req.extensions().contains::<ErrorPageDispatch>();
             let resp = inner.call(req, state).await;
             let status = resp.status();
             if !status.is_client_error() && !status.is_server_error() {
@@ -259,22 +276,32 @@ impl<S: Clone + Send + Sync + 'static> Endpoint<S> for ErrorPageEndpoint<S> {
             let Some(rule) = pages.rule_for(status) else {
                 return resp;
             };
-            if !pages.recursive && resp.extensions().contains::<ErrorPageMarker>() {
+            if original_dispatch
+                || (!pages.recursive && resp.extensions().contains::<ErrorPageMarker>())
+            {
                 return resp;
             }
             let mut page_req = Request::get(&rule.target);
             // 内部跳转标记：让 `location ... internal` / `@named` 的守卫放行
             //（与 nginx 的 `error_page` 内部重定向同一语义）。
             page_req.extensions_mut().insert(InternalRedirect);
-            if let Some(remote) = remote {
-                page_req.set_remote_addr(remote);
-            }
+            page_req.extensions_mut().insert(ErrorPageDispatch);
+            page_req.apply_connection_facts(&connection);
+            page_req.copy_access_headers(&access_headers);
             if let Some(host) = &host {
                 page_req
                     .headers_mut()
                     .insert(KnownHeader::Host, host.as_str());
             }
-            let mut page = inner.call(page_req, state).await;
+            // 从完整中间件链入口重跑 access 阶段：错误页目标不能成为
+            // BasicAuth / ACL / SecureLink / PanelGuard 的免检通道。
+            let mut page = xorevia_middleware::Next::new(
+                middlewares.slice(),
+                state,
+                inner.as_ref(),
+            )
+            .run(page_req)
+            .await;
             if page.status().is_client_error() || page.status().is_server_error() {
                 // 错误页自身也失败：保留原始错误，绝不循环或把它升级成 200
                 return resp;
@@ -313,15 +340,17 @@ where
     if !pages.recursive && resp.extensions().contains::<ErrorPageMarker>() {
         return resp;
     }
-    // 内部请求：方法固定 GET，头部只带最小集（不带原请求的 Accept-Encoding 等，
-    // 否则错误页会被按客户端的协商压成客户端不认识的编码）
+    // 内部请求：方法固定 GET，但保留原请求的访问上下文（凭证/身份头/可信
+    // 代理链）；报体与逐跳头由 `copy_access_headers_from` 剔除。
     let mut inner = Request::get(&rule.target);
     // 同 `ErrorPageEndpoint`：错误页是内部跳转，`internal` / `@named` 守卫应放行。
     inner.extensions_mut().insert(InternalRedirect);
-    inner.set_remote_addr(original.remote_addr().unwrap_or_else(|| {
+    inner.inherit_connection_facts_from(original);
+    inner.copy_access_headers_from(original);
+    if inner.remote_addr().is_none() {
         // 内部派发没有真实对端：用一个不可路由的占位而不是伪造客户端地址
-        "0.0.0.0:0".parse().expect("字面量地址")
-    }));
+        inner.set_remote_addr("0.0.0.0:0".parse().expect("字面量地址"));
+    }
     if let Some(host) = original.host() {
         inner.headers_mut().insert(KnownHeader::Host, host);
     }
@@ -458,7 +487,10 @@ mod tests {
         let pages = ErrorPages::new()
             .on(StatusCode::NOT_FOUND, "/404.html")
             .unwrap();
-        let ep = pages.wrap(Arc::new(Router));
+        let ep = pages.wrap(
+            Arc::new(xorevia_middleware::Middlewares::<()>::new()),
+            Arc::new(Router),
+        );
         let resp = ep.call(Request::get("/nope"), &()).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         match resp.body() {

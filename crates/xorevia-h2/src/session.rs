@@ -75,6 +75,9 @@ pub struct H2Config {
     pub huffman: bool,
     /// 连接空闲（等下一帧）与写阻塞的超时。
     pub idle_timeout: Duration,
+    /// 每连接最多派发多少个请求；达到后发 `GOAWAY(NO_ERROR)`，与 h1 的
+    /// `max_keepalive_requests` 同口径。0 = 不限（显式选择）。
+    pub max_requests: usize,
     /// 可选的 `Server` 响应头。
     pub server_header: Option<String>,
 }
@@ -90,6 +93,7 @@ impl Default for H2Config {
             max_body_bytes: 8 * 1024 * 1024,
             huffman: true,
             idle_timeout: Duration::from_secs(65),
+            max_requests: 1000,
             server_header: None,
         }
     }
@@ -170,6 +174,9 @@ where
         peer_initial_window: 65_535,
         dispatch_slots: slots,
         body_inflight: 0,
+        served: 0,
+        goaway_sent: false,
+        goaway_last_peer_id: None,
         request_deadline: None,
     };
 
@@ -597,7 +604,8 @@ async fn send_file<W: AsyncWrite + Unpin>(
     {
         return Ok(false);
     }
-    let mut f = tokio::fs::File::open(&*file.path).await?;
+    // 与 H1/H3 共用已验证句柄入口，避免按路径重开跟随替换后的链接。
+    let mut f = file.open_for_send().await?;
     if file.start > 0 {
         f.seek(io::SeekFrom::Start(file.start)).await?;
     }
@@ -691,6 +699,14 @@ struct Reader {
     dispatch_slots: Arc<tokio::sync::Semaphore>,
     /// 连接级报体总账：所有在途流已缓存的请求体字节数之和（不是每流各算一份）。
     body_inflight: usize,
+    /// 本连接已经派发的请求数：与 h1 的 `max_keepalive_requests` 同口径。
+    served: u64,
+    /// 已发出 `GOAWAY(NO_ERROR)`：`last_stream_id` 及更早的已接收流照常完成，
+    /// 更晚的新流一律 `REFUSED_STREAM`。
+    goaway_sent: bool,
+    /// GOAWAY 帧里承诺处理的最高对端流编号；不能用当前 `last_peer_id` 代替，
+    /// 因为发完 GOAWAY 后收到的新流也会推进后者。
+    goaway_last_peer_id: Option<u32>,
     /// 从收到首字节开始累计的首个请求（含前言/帧头/载荷）截止时间。
     /// 每次完整读取一小段都不能重置它；所有待处理请求结束后才重新计窗。
     request_deadline: Option<Instant>,
@@ -746,6 +762,12 @@ impl Reader {
         }
 
         loop {
+            // 写半因超时/写失败退出后 rx 被 drop：读半若继续跑，就会在没人能
+            // 回写字节的连接上无限派发业务任务（每 dispatch 还重置读窗口）。
+            // 这里是唯一的收口点——所有读取路径都经过本循环。
+            if self.tx.is_closed() {
+                return Ok(());
+            }
             if !self.pending.is_empty() {
                 active_request_window = true;
                 if self.request_deadline.is_none() {
@@ -840,19 +862,25 @@ impl Reader {
             Some(FrameType::RstStream) => {
                 let code = rst_stream::parse(&body)
                     .map_err(|_| Violation::Connection(code::FRAME_SIZE_ERROR))?;
+                // recv_rst 对已关闭流是幂等的，但 RFC 9113 §5.1 要求忽略这种
+                // RST。旧实现无条件回一个 RST_STREAM：对端只需反复 reset 同一
+                // 条已关闭的流就能 1:1 放大我们的帧与 CPU（不需开新流）。
+                let was_live = self.streams.get(head.stream_id).is_some();
                 self.streams.recv_rst(head.stream_id)?;
                 if let Some(p) = self.pending.remove(&head.stream_id) {
                     self.body_inflight = self.body_inflight.saturating_sub(p.body.len());
                 }
                 self.budget.lock().await.close(head.stream_id);
                 self.notify.notify_waiters();
-                let _ = self
-                    .tx
-                    .send(Cmd::Rst {
-                        id: head.stream_id,
-                        code,
-                    })
-                    .await;
+                if was_live {
+                    let _ = self
+                        .tx
+                        .send(Cmd::Rst {
+                            id: head.stream_id,
+                            code,
+                        })
+                        .await;
+                }
                 Ok(())
             }
             Some(FrameType::GoAway) => {
@@ -979,6 +1007,20 @@ impl Reader {
             .decoder
             .decode_bytes_capped(block, self.cfg.max_header_list_size)
             .map_err(|_| Violation::Connection(code::COMPRESSION_ERROR))?;
+
+        // 已达每连接请求上限：HPACK 已解完（动态表必须保持同步），但不再
+        // 派发新流；在途流（pending 中的 trailers）照常走完。
+        if self.goaway_sent && !self.pending.contains_key(&id) {
+            let _ = self.streams.recv_rst(id);
+            let _ = self
+                .tx
+                .send(Cmd::Rst {
+                    id,
+                    code: code::REFUSED_STREAM,
+                })
+                .await;
+            return Ok(());
+        }
 
         if self.pending.contains_key(&id) {
             // trailers：并入请求头（业务模型没有独立 trailer 容器）。
@@ -1178,6 +1220,35 @@ impl Reader {
         self.body_inflight = self.body_inflight.saturating_sub(p.body.len());
         self.streams.send_end(id);
 
+        // 每连接请求数封顶：与 h1 的 max_keepalive_requests 同一口径。
+        // 第 cap 个请求照常完成，同时发 GOAWAY(NO_ERROR) 通知对端另开连接；
+        // 之后的流直接 REFUSED_STREAM，在途流不受影响。max_requests = 0 表示不限。
+        if self.cfg.max_requests > 0 {
+            self.served += 1;
+            if self.served == self.cfg.max_requests as u64 && !self.goaway_sent {
+                self.goaway_sent = true;
+                let last = self.streams.last_peer_id();
+                self.goaway_last_peer_id = Some(last);
+                let _ = self
+                    .tx
+                    .send(Cmd::GoAway {
+                        last,
+                        code: code::NO_ERROR,
+                    })
+                    .await;
+            } else if self.goaway_sent && self.goaway_last_peer_id.is_none_or(|last| id > last) {
+                let _ = self.streams.recv_rst(id);
+                let _ = self
+                    .tx
+                    .send(Cmd::Rst {
+                        id,
+                        code: code::REFUSED_STREAM,
+                    })
+                    .await;
+                return;
+            }
+        }
+
         // 并发闸门：在真正 spawn 业务任务之前抢占许可，抢不到就回 REFUSED_STREAM，
         // 不建业务任务——避免 CVE-2023-44487 同构的瞬间 RST 泛滥把任务无上限堆积。
         let Ok(permit) = self.dispatch_slots.clone().try_acquire_owned() else {
@@ -1215,8 +1286,11 @@ impl Reader {
         let service = self.service.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let _permit = permit; // 许可随业务任务在途一直持有，任务结束自动归还
             let resp = service.call(p.req).await;
+            // 许可代表"业务任务在途"，不是"响应已排队"：写完响应前就归还，
+            // 否则 writer 背压/文件读取阻塞时会把 128 个槽位全钉住，后续流
+            // 一律 REFUSED_STREAM（第三轮审计 H-3）。有界 channel 自身已提供背压。
+            drop(permit);
             let _ = tx
                 .send(Cmd::Response {
                     id,
@@ -1304,7 +1378,13 @@ fn build_request(fields: Vec<Field>, peer: SocketAddr, secure: bool) -> Result<R
                     if method.is_some() {
                         return Err(());
                     }
-                    if value.is_empty() {
+                    // 字段值的通用检查只挡控制字符，空格与 obs-text 仍能通过；
+                    // :method 会被 codec 原样写进 h1 上游请求行（目标字段反而做了
+                    // percent 编码），所以这里必须与 h1 解析器同口径要求整串 token，
+                    // 否则 "GET /admin" 之类会变成畸形请求行并绕过按路径判定 ACL。
+                    if value.is_empty()
+                        || value.as_bytes().iter().any(|b| !is_token_byte(*b))
+                    {
                         return Err(());
                     }
                     method = Some(Method::from_token(value.as_bytes()));
@@ -1593,6 +1673,22 @@ mod tests {
         assert!(
             build_request(fs, peer(), false).is_err(),
             "头名含空格（非 token）必须拒绝"
+        );
+    }
+
+    #[test]
+    fn method_outside_token_charset_is_rejected_before_it_reaches_the_upstream() {
+        // ":method: GET /admin" 会被 proxy/codec.rs 原样写成
+        // "GET /admin /public HTTP/1.1"，而本地 ACL 只看 :path=/public。
+        let fs = fields(&[
+            (":method", "GET /admin"),
+            (":path", "/public"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+        ]);
+        assert!(
+            build_request(fs, peer(), false).is_err(),
+            "含空格的 :method 必须拒绝，不能原样转发给 HTTP/1.1 上游"
         );
     }
 
@@ -1952,6 +2048,9 @@ mod tests {
             peer_initial_window: 65_535,
             dispatch_slots,
             body_inflight: 0,
+            served: 0,
+            goaway_sent: false,
+            goaway_last_peer_id: None,
             request_deadline: None,
         };
         (reader, rx)
@@ -1997,6 +2096,97 @@ mod tests {
             matches!(cmd, Some(Cmd::Rst { code: c, .. }) if c == crate::frame::code::REFUSED_STREAM),
             "第二条流的命令必须是 REFUSED_STREAM"
         );
+    }
+
+    #[tokio::test]
+    async fn request_cap_sends_goaway_and_refuses_later_streams() {
+        let cfg = H2Config {
+            max_requests: 1,
+            ..H2Config::default()
+        };
+        let (mut reader, mut rx) = make_reader(cfg);
+        reader.pending.insert(1, pending_req());
+        reader.dispatch(1).await;
+        let cmd = rx.recv().await.expect("达到上限必须发 GOAWAY");
+        assert!(
+            matches!(cmd, Cmd::GoAway { code, .. } if code == crate::frame::code::NO_ERROR),
+            "第一条请求照常完成并收到 NO_ERROR GOAWAY"
+        );
+        reader.pending.insert(3, pending_req());
+        reader.dispatch(3).await;
+        let cmd = rx.recv().await.expect("上限后必须拒绝新流");
+        assert!(matches!(cmd, Cmd::Rst { code, .. } if code == crate::frame::code::REFUSED_STREAM));
+    }
+
+    #[tokio::test]
+    async fn goaway_still_completes_a_stream_that_was_visible_when_it_was_sent() {
+        let cfg = H2Config {
+            max_requests: 1,
+            ..H2Config::default()
+        };
+        let (mut reader, mut rx) = make_reader(cfg);
+        // 流 3 的 HEADERS 已在 cap 触发前收到，但 END_STREAM 尚未到达，因此
+        // 还在 pending 中。GOAWAY 的 last_stream_id 会包含 3，不能在它随后
+        // 结束时误回 REFUSED_STREAM。
+        reader
+            .streams
+            .recv_headers(1, true)
+            .expect("流 1 建流并结束");
+        reader
+            .streams
+            .recv_headers(3, false)
+            .expect("流 3 先收首部");
+        reader.pending.insert(1, pending_req());
+        reader.pending.insert(3, pending_req());
+        reader.dispatch(1).await;
+        let goaway = rx.recv().await.expect("达到上限必须发 GOAWAY");
+        assert!(matches!(goaway, Cmd::GoAway { last: 3, .. }));
+
+        reader.dispatch(3).await;
+        loop {
+            let cmd = rx.recv().await.expect("旧流必须正常完成");
+            match cmd {
+                Cmd::Response { id: 3, .. } => break,
+                Cmd::Rst { id: 3, .. } => panic!("GOAWAY 范围内的旧流被误拒绝"),
+                _ => {} // 流 1 的响应可能先入队
+            }
+        }
+
+        reader
+            .streams
+            .recv_headers(5, true)
+            .expect("GOAWAY 后收到新流");
+        reader.pending.insert(5, pending_req());
+        reader.dispatch(5).await;
+        loop {
+            let cmd = rx.recv().await.expect("新流仍必须拒绝");
+            if matches!(
+                cmd,
+                Cmd::Rst { id: 5, code } if code == crate::frame::code::REFUSED_STREAM
+            ) {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rst_on_an_already_closed_stream_is_ignored() {
+        let (mut reader, mut rx) = make_reader(H2Config::default());
+        // 流 1 先被服务端关闭；对端再回一个 RST 不应得到 1:1 的 RST 回显。
+        reader.streams.recv_headers(1, false).expect("开流");
+        let _ = reader.streams.recv_rst(1);
+        let mut frame = Vec::new();
+        rst_stream::write(&mut frame, 1, crate::frame::code::NO_ERROR);
+        let body = frame[9..].to_vec(); // 去掉 9 字节帧头，只留负载
+        let head = crate::frame::Head {
+            len: body.len(),
+            kind: Some(crate::frame::FrameType::RstStream),
+            raw_type: crate::frame::FrameType::RstStream as u8,
+            flags: 0,
+            stream_id: 1,
+        };
+        reader.handle(head, body).await.expect("幂等 RST 不应报错");
+        assert!(rx.try_recv().is_err(), "已关闭流上的 RST 不得回显");
     }
 
     #[tokio::test]

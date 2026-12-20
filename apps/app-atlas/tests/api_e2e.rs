@@ -120,12 +120,13 @@ fn request_with(
     for (k, v) in extra {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    if method == "POST"
+    if (method == "POST" || body.is_some())
         && !extra
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
     {
-        // 无报体的 POST 也要声明长度，否则服务器会一直等
+        // 无报体的 POST 也要声明长度，否则服务器会一直等；其他方法带正文时
+        // 同样必须声明，否则关闭连接时未读正文会让 Windows 偶发 RST。
         let n = body.map_or(0, |b| b.len());
         req.push_str(&format!("Content-Length: {n}\r\n"));
     }
@@ -335,9 +336,10 @@ async fn business_middleware_runs() {
     let blocked = srv.get("GET", "/api/admin/users", &[]);
     assert_eq!(blocked.status, 403);
 
-    // 带正确令牌则放行（放行后没有该路由 -> 404，证明短路发生在业务中间件）
+    // 审计 M-3：装配未注入管理令牌 → fail-closed，连旧演示值 `secret`
+    // （曾写死在源码里）也必须 403，不能放行到"路由未注册 404"。
     let passed = srv.get("GET", "/api/admin/users", &[("X-Admin-Token", "secret")]);
-    assert_eq!(passed.status, 404);
+    assert_eq!(passed.status, 403);
 
     // 框架安全头 + 业务 map_response 中间件
     let r = srv.get("GET", "/api/health", &[]);
@@ -453,7 +455,10 @@ fn panel_db_path() -> std::path::PathBuf {
 /// 两个面板用例共用一个库（同进程只能有一个账号库），所以这里必须两种路径都能走。
 fn panel_session(srv: &Srv) -> String {
     const BODY: &str = r#"{"username":"admin","password":"atlas-e2e-passphrase"}"#;
-    let json = [("Content-Type", "application/json")];
+    let json = [
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer atlas-panel-setup-token"),
+    ];
     let setup = request_with(
         srv.addr,
         "POST",
@@ -496,6 +501,9 @@ async fn panel_requires_login_then_serves_loopback() {
     let srv = Srv::start_with(xorevia_app_shared::AssemblyConfig {
         panel_enabled: Some(true),
         panel_db: Some(panel_db_path()),
+        panel_setup_token: xorevia_app_shared::SecretToken::new(Some(
+            "atlas-panel-setup-token".into(),
+        )),
         ..xorevia_app_shared::AssemblyConfig::default()
     })
     .await;
@@ -547,6 +555,9 @@ async fn panel_session_and_mcp_token_are_independent_gates() {
         mcp_enabled: Some(true),
         mcp_token: xorevia_app_shared::SecretToken::new(Some(MCP_TOKEN.into())),
         panel_db: Some(panel_db_path()),
+        panel_setup_token: xorevia_app_shared::SecretToken::new(Some(
+            "atlas-panel-setup-token".into(),
+        )),
         ..xorevia_app_shared::AssemblyConfig::default()
     })
     .await;
@@ -570,8 +581,12 @@ async fn panel_session_and_mcp_token_are_independent_gates() {
     // MCP：缺令牌 / 错令牌 → 401；答对 → 到达处理器（GET 探测按 spec 405）
     assert_eq!(srv.get("GET", "/api/mcp", &[]).status, 401);
     assert_eq!(
-        srv.get("GET", "/api/mcp", &[("Authorization", "Bearer wrong-token")])
-            .status,
+        srv.get(
+            "GET",
+            "/api/mcp",
+            &[("Authorization", "Bearer wrong-token")]
+        )
+        .status,
         401
     );
     // 面板会话不能替代 MCP 令牌（反之亦然）
@@ -661,7 +676,10 @@ async fn prometheus_histogram_is_scrapeable() {
     assert_eq!(last_le, "+Inf", "必须以 le=\"+Inf\" 收尾");
 
     // 3) `_count` / `_sum` 必须各成一条序列
-    for name in ["xorevia_request_duration_count", "xorevia_request_duration_sum"] {
+    for name in [
+        "xorevia_request_duration_count",
+        "xorevia_request_duration_sum",
+    ] {
         let needle = format!("{name} ");
         let line = text
             .lines()
@@ -930,7 +948,10 @@ mod upload_e2e {
 async fn access_log_writes_one_line_per_request() {
     // 落临时文件：stdout 在测试进程里会被 cargo 截走，无法断言
     let dir = std::env::temp_dir();
-    let path = dir.join(format!("xorevia-api-e2e-accesslog-{}.log", std::process::id()));
+    let path = dir.join(format!(
+        "xorevia-api-e2e-accesslog-{}.log",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&path);
 
     // 真实服务器照常起：三个不同状态的请求（200 / 404 / 405）
@@ -1027,13 +1048,16 @@ async fn auth_token_gates_every_business_route() {
 /// 正确凭据 → 放行到业务路由；错误凭据 → 401。
 ///
 /// 注意：这条用例**只在显式配置了 htpasswd 文件时才挂中间件**——
-/// 默认装配不带认证，否则三个发行版会突然要求登录。
+/// 默认装配不带认证，否则两个发行版会突然要求登录。
 #[cfg(feature = "basic-auth")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn basic_auth_gates_requests_and_exposes_realm() {
     // 写一份只有 alice/secret 的 htpasswd
     let dir = std::env::temp_dir();
-    let path = dir.join(format!("xorevia-api-e2e-htpasswd-{}.txt", std::process::id()));
+    let path = dir.join(format!(
+        "xorevia-api-e2e-htpasswd-{}.txt",
+        std::process::id()
+    ));
     std::fs::write(&path, "alice:secret\n").expect("写 htpasswd");
 
     let gov = xorevia_app_shared::AssemblyConfig {

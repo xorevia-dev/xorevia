@@ -14,11 +14,10 @@
  *
  * ## 认证：账号 + 会话 Cookie（2026-11-28）
  *
- * 面板不再有装配期令牌。首次打开时页面调用 `/auth/status` 得知"库里还没有账号"，
- * 让用户设置管理员用户名/口令（`/auth/setup`）；之后 `/auth/login` 换一个
- * `HttpOnly` 会话 Cookie。**JS 读不到也存不到任何凭据**——Cookie 由浏览器自己
- * 按 `Path=/api/panel` + `SameSite=Strict` 发送，这正是它比旧的
- * `sessionStorage` 令牌更安全的地方（XSS 拿不走会话）。
+ * 面板不再有装配期登录令牌。首次打开时页面调用 `/auth/status` 得知"库里还没有账号"，
+ * 要求填写一次性 `[panel].setup_token` 并设置管理员用户名/口令（`/auth/setup`）；之后
+ * `/auth/login` 换一个 `HttpOnly` 会话 Cookie，由浏览器按 `Path=/api/panel` +
+ * `SameSite=Strict` 发送；初始化凭证不写入 Cookie 或 sessionStorage。
  *
  * 会话过期/被踢时服务端回 401，本层广播 `xorevia-panel-auth-required`，
  * 页面外壳据此回到登录界面。`/auth/*` 自身的 401 只是"口令不对"，不广播。
@@ -59,8 +58,13 @@ async function errorMessage(r: Response, method: string, path: string): Promise<
 }
 
 /** 一次面板请求：同源 Cookie 自动带上，不做任何缓存。 */
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json", ...extraHeaders };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const r = await fetch(`${BASE}${path}`, {
     method,
@@ -200,8 +204,13 @@ export const panel = {
   authStatus: () => request<AuthStatus>("GET", "/auth/status"),
 
   /** 首次初始化管理员；成功即已登录（服务端直接下发会话 Cookie）。 */
-  setup: (username: string, password: string) =>
-    request<AuthResult>("POST", "/auth/setup", { username, password }),
+  setup: (username: string, password: string, setupToken: string) =>
+    request<AuthResult>(
+      "POST",
+      "/auth/setup",
+      { username, password },
+      { Authorization: `Bearer ${setupToken}` },
+    ),
 
   login: (username: string, password: string) =>
     request<AuthResult>("POST", "/auth/login", { username, password }),

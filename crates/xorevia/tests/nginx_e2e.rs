@@ -515,6 +515,42 @@ async fn spawn_memcached_miss() -> SocketAddr {
     addr
 }
 
+/// 只回报 `X-Hop` 是否到达上游，供内部重派发后的逐跳头回归使用。
+#[cfg(all(feature = "proxy", feature = "error-page"))]
+async fn spawn_x_hop_probe_upstream() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind x-hop upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept x-hop probe");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut tmp).await.expect("read x-hop request");
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        let body = if head.contains("\r\nx-hop:") {
+            "x-hop-present"
+        } else {
+            "x-hop-absent"
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+    addr
+}
+
 #[cfg(feature = "proxy")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxy_forwards_path_and_upstream_headers() {
@@ -933,6 +969,156 @@ async fn error_page_rewrites_body_but_keeps_status() {
     let resp = get(addr, "/gone").await;
     assert_eq!(resp.status, 404, "错误页不得把状态码洗成 200");
     assert_eq!(resp.text(), "<h1>missing</h1>");
+    sd.trigger();
+}
+
+#[cfg(feature = "error-page")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn error_page_internal_dispatch_reruns_global_access_control() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xorevia::error_page::ErrorPages;
+    use xorevia::middleware::Next;
+    use xorevia::{BoxFuture, Middleware, Request};
+
+    #[derive(Clone)]
+    struct ProtectTarget {
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Middleware<NoState> for ProtectTarget {
+        fn handle<'a>(
+            &'a self,
+            req: Request,
+            next: Next<'a, NoState>,
+        ) -> BoxFuture<'a, Response> {
+            if req.path() == "/secret.html" {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { AppError::Unauthorized("protected".into()).into_response() })
+            } else {
+                next.run(req)
+            }
+        }
+    }
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let pages = ErrorPages::new()
+        .on(StatusCode::NOT_FOUND, "/secret.html")
+        .expect("rule");
+    let app = App::new()
+        .get("/missing", || async {
+            AppError::NotFoundMsg("missing".into()).into_response()
+        })
+        .get("/secret.html", || async { "top-secret-error-page" })
+        .use_middleware(Arc::new(ProtectTarget { hits: hits.clone() }))
+        .error_pages(pages);
+    let (addr, sd, _join) = spawn(app).await;
+
+    let resp = get(addr, "/missing").await;
+    assert_eq!(resp.status, 404, "错误页目标拒绝时保留原始错误");
+    assert_ne!(resp.text(), "top-secret-error-page");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "内部错误页必须重跑访问闸");
+    sd.trigger();
+}
+
+/// 内部错误页重派发不能丢失 `Connection` 对自定义逐跳头的点名名单。
+/// 否则名单随 Connection 删除后，代理无法再识别 X-Hop，会把它转发给上游。
+#[cfg(all(feature = "proxy", feature = "error-page"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn error_page_internal_dispatch_drops_nominated_hop_headers_before_proxy() {
+    use xorevia::error_page::ErrorPages;
+    use xorevia::proxy::Proxy;
+
+    let upstream = spawn_x_hop_probe_upstream().await;
+    let proxy = Proxy::to(&format!("http://{upstream}")).expect("上游地址");
+    let pages = ErrorPages::new()
+        .on(StatusCode::NOT_FOUND, "/internal")
+        .expect("rule");
+    let app = App::new()
+        .get("/missing", || async {
+            AppError::NotFoundMsg("missing".into()).into_response()
+        })
+        .proxy("/internal", proxy)
+        .error_pages(pages);
+    let (addr, sd, _join) = spawn(app).await;
+
+    let resp = get_with_headers(
+        addr,
+        "/missing",
+        &[("Connection", "X-Hop"), ("X-Hop", "secret")],
+    )
+    .await;
+    assert_eq!(resp.status, 404, "错误页目标的 200 保留原始错误状态");
+    assert_eq!(resp.text(), "x-hop-absent", "逐跳头不得经内部重派发泄露到上游");
+    sd.trigger();
+}
+
+/// 13 C-233：错误页内部 GET 重跑 ACL 时，还必须保留 `PeerInfo`。
+///
+/// 只复制 `remote_addr` 不够：ACL 只从 `PeerInfo` 取来源，拿不到时带 IP 条件的
+/// deny 规则会因为 `ips` 非空而"不匹配"，随后落到默认 allow，等于错误页目标
+/// 对所有来源免检。这里用 loopback deny 规则钉住真实来源仍在。
+#[cfg(all(feature = "access-path", feature = "error-page"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn error_page_internal_dispatch_keeps_peer_facts_for_acl() {
+    use xorevia::acl::{Acl, IpRange, Rule};
+    use xorevia::error_page::ErrorPages;
+
+    let acl = Acl::new()
+        .add(
+            Rule::deny()
+                .range(IpRange::Loopback)
+                .path_exact("/secret.html"),
+        )
+        .expect("ACL 规则合法");
+    let header_acl = Acl::new()
+        .add(
+            Rule::deny()
+                .header("x-blocked", xorevia::acl::ValueMatch::Present)
+                .path_exact("/header-secret.html"),
+        )
+        .expect("header ACL 规则合法");
+    let pages = ErrorPages::new()
+        .on(StatusCode::NOT_FOUND, "/secret.html")
+        .expect("rule")
+        .on(StatusCode::GONE, "/header-secret.html")
+        .expect("rule");
+    let app = App::new()
+        .get("/missing", || async {
+            AppError::NotFoundMsg("missing".into()).into_response()
+        })
+        .get("/gone", || async {
+            AppError::custom(StatusCode::GONE, "gone").into_response()
+        })
+        .get("/secret.html", || async { "top-secret-error-page" })
+        .get("/header-secret.html", || async { "top-secret-header-page" })
+        .use_middleware(Arc::new(acl))
+        .use_middleware(Arc::new(header_acl))
+        .error_pages(pages);
+    let (addr, sd, _join) = spawn(app).await;
+
+    let direct = get(addr, "/secret.html").await;
+    assert_eq!(direct.status, 403, "前置条件：原始请求的 IP 规则必须生效");
+
+    let resp = get(addr, "/missing").await;
+    assert_eq!(resp.status, 404);
+    assert_ne!(
+        resp.text(),
+        "top-secret-error-page",
+        "内部错误页不得因丢失 PeerInfo 而绕过来源 ACL"
+    );
+
+    // `/gone` 与 IP 规则的目标不同，确保这里只验证 header 条件是否随内部
+    // GET 保留；不带 `x-blocked` 的对照请求必须能取到错误页。
+    let control = get(addr, "/gone").await;
+    assert_eq!(control.status, 410);
+    assert_eq!(control.text(), "top-secret-header-page");
+    let header_resp = get_with_headers(addr, "/gone", &[("x-blocked", "1")]).await;
+    assert_eq!(header_resp.status, 410);
+    assert_ne!(
+        header_resp.text(),
+        "top-secret-header-page",
+        "内部错误页不得因丢弃原始请求头而绕过 header ACL"
+    );
     sd.trigger();
 }
 

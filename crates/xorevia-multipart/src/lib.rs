@@ -133,6 +133,13 @@ impl<S: Clone + Send + Sync + 'static> FromRequest<S> for Multipart {
         let mut inner = multer::Multipart::with_reader(&body[..], boundary);
         let mut fields = Vec::new();
         while let Some(field) = inner.next_field().await.map_err(multer_error)? {
+            // 在读取该字段内容之前计数：第 MAX_FIELDS+1 个字段直接拒绝，
+            // 连它的字节都不物化（字段数放大是本模块唯一无上游等价物的面）。
+            if fields.len() >= MAX_FIELDS {
+                return Err(AppError::PayloadTooLarge {
+                    limit: MAX_FIELDS as u64,
+                });
+            }
             let name = field.name().map(str::to_owned);
             let file_name = field.file_name().map(str::to_owned);
             let ct = field.content_type().map(|m| m.to_string());
@@ -148,9 +155,21 @@ impl<S: Clone + Send + Sync + 'static> FromRequest<S> for Multipart {
     }
 }
 
+/// 单个 multipart 报体的字段数上限。
+///
+/// 字节维度天然有界：报体在连接层已物化成 `Bytes`（受 `max_body_bytes` 与
+/// 可选的 `BodyLimit` 中间件双重约束），给 multer 配 `SizeLimit` 只能设出
+/// "恒等于报体长度"的假闸门。真正的放大面是**字段数**——每个字段都带
+/// name / filename / content_type 三份 `String` 堆分配，2 MiB 报体可被切成
+/// 上万极小分段，堆开销数倍于报体本身，且后续业务遍历成本同步放大。
+/// 取 1024 与常见表单框架的字段数上限同量级（正常表单远低于此）。
+const MAX_FIELDS: usize = 1024;
+
 /// multer 错误 → 框架错误：超限单独映射，其余都是请求本身有问题。
 fn multer_error(e: multer::Error) -> AppError {
     match e {
+        // 映射保留：一旦将来接入 `Constraints::size_limit` 即刻生效。
+        // 当前字节上限由上游连接层与 BodyLimit 把守（见 MAX_FIELDS 注释）。
         multer::Error::FieldSizeExceeded { limit, .. } => AppError::PayloadTooLarge { limit },
         multer::Error::StreamSizeExceeded { limit } => AppError::PayloadTooLarge { limit },
         other => AppError::BadRequest(format!("multipart 解析失败: {other}")),
@@ -224,6 +243,45 @@ mod tests {
             vec!["1.txt", "2.txt", "3.txt"],
             "重复字段必须保持出现顺序"
         );
+    }
+
+    #[tokio::test]
+    async fn field_count_at_the_cap_is_accepted() {
+        let parts: Vec<String> = (0..MAX_FIELDS)
+            .map(|i| format!("Content-Disposition: form-data; name=\"f{i}\"\r\n\r\nx"))
+            .collect();
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let mut req = request(
+            Some("multipart/form-data; boundary=--XOREVIA"),
+            body_of(&refs),
+        );
+        let mp = Multipart::from_request(&mut req, &NoState).await.unwrap();
+        assert_eq!(mp.len(), MAX_FIELDS, "恰好等于上限的字段数应放行");
+    }
+
+    #[tokio::test]
+    async fn field_count_over_the_cap_is_413() {
+        // 字段数放大：每个字段三份 String 堆分配，2 MiB 报体可切上万分段。
+        // 第 MAX_FIELDS+1 个字段必须在读取其内容之前就被拒绝。
+        let parts: Vec<String> = (0..=MAX_FIELDS)
+            .map(|i| format!("Content-Disposition: form-data; name=\"f{i}\"\r\n\r\nx"))
+            .collect();
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let mut req = request(
+            Some("multipart/form-data; boundary=--XOREVIA"),
+            body_of(&refs),
+        );
+        let err = Multipart::from_request(&mut req, &NoState)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            xorevia_core::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(matches!(
+            err,
+            AppError::PayloadTooLarge { limit } if limit as usize == MAX_FIELDS
+        ));
     }
 
     #[tokio::test]

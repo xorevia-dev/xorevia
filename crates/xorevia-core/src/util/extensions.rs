@@ -2,15 +2,23 @@
 //!
 //! 用于承载路由参数以外的框架注入物（升级通道、请求 ID、计时起点等），
 //! 仅依赖 `std::any::TypeId`，无第三方 typemap。
+//!
+//! ## 为什么是 `Vec` 而不是 `HashMap`
+//!
+//! 这是**每请求**都要写几次、读十几次的容器，而条目数极少（连接层 + 中间件 +
+//! 路由通常 4~8 条）。`HashMap` 的固定成本在这个规模上是纯亏：首次 `insert`
+//! 就要建表（一次分配 + 增长策略），每次 `get` 要跑一遍 SipHash，键还只有
+//! 8 字节的 `TypeId`。改成紧凑 `Vec` 后：零空闲表、`insert`/`get` 是若干次
+//! `u64` 比较，条目数的线性扫描在 8 条内远快于一次哈希。
+//! 对外 API 与语义（插入覆盖同类型、`remove` 取出、`len` 为条目数）不变。
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::fmt;
 
 /// 按类型存取的异构容器，`Send + Sync`。
 #[derive(Default)]
 pub struct Extensions {
-    map: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    entries: Vec<(TypeId, Box<dyn Any + Send + Sync>)>,
 }
 
 impl Extensions {
@@ -20,43 +28,52 @@ impl Extensions {
 
     /// 插入值，返回旧值（如有）。
     pub fn insert<T: Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
-        self.map
-            .insert(TypeId::of::<T>(), Box::new(val))
-            .and_then(|b| b.downcast::<T>().ok())
-            .map(|b| *b)
+        let key = TypeId::of::<T>();
+        if let Some(slot) = self.entries.iter_mut().find(|(id, _)| *id == key) {
+            let old = std::mem::replace(&mut slot.1, Box::new(val));
+            return old.downcast::<T>().ok().map(|b| *b);
+        }
+        self.entries.push((key, Box::new(val)));
+        None
     }
 
     /// 读取引用。
     pub fn get<T: 'static>(&self) -> Option<&T> {
-        self.map
-            .get(&TypeId::of::<T>())
-            .and_then(|b| b.downcast_ref::<T>())
+        let key = TypeId::of::<T>();
+        self.entries
+            .iter()
+            .find(|(id, _)| *id == key)
+            .and_then(|(_, v)| v.downcast_ref::<T>())
     }
 
     pub fn get_mut<T: 'static>(&mut self) -> Option<&mut T> {
-        self.map
-            .get_mut(&TypeId::of::<T>())
-            .and_then(|b| b.downcast_mut::<T>())
+        let key = TypeId::of::<T>();
+        self.entries
+            .iter_mut()
+            .find(|(id, _)| *id == key)
+            .and_then(|(_, v)| v.downcast_mut::<T>())
     }
 
     /// 取出并移除（Handler 消费式提取用）。
     pub fn remove<T: 'static>(&mut self) -> Option<T> {
-        self.map
-            .remove(&TypeId::of::<T>())
-            .and_then(|b| b.downcast::<T>().ok())
-            .map(|b| *b)
+        let key = TypeId::of::<T>();
+        let at = self.entries.iter().position(|(id, _)| *id == key)?;
+        // `swap_remove`：本容器不暴露顺序，O(1) 优于 `Vec::remove` 的整体前移。
+        let (_, boxed) = self.entries.swap_remove(at);
+        boxed.downcast::<T>().ok().map(|b| *b)
     }
 
     pub fn contains<T: 'static>(&self) -> bool {
-        self.map.contains_key(&TypeId::of::<T>())
+        let key = TypeId::of::<T>();
+        self.entries.iter().any(|(id, _)| *id == key)
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -70,7 +87,7 @@ impl Clone for Extensions {
 impl fmt::Debug for Extensions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Extensions")
-            .field("len", &self.map.len())
+            .field("len", &self.entries.len())
             .finish()
     }
 }
@@ -93,6 +110,8 @@ mod tests {
         assert_eq!(ext.len(), 2);
         assert_eq!(ext.remove::<A>().unwrap().0, 1);
         assert_eq!(ext.len(), 1);
+        assert!(!ext.contains::<A>());
+        assert!(ext.contains::<B>());
     }
 
     #[test]
@@ -101,5 +120,25 @@ mod tests {
         ext.insert(A(7));
         ext.get_mut::<A>().unwrap().0 = 9;
         assert_eq!(ext.get::<A>().unwrap().0, 9);
+    }
+
+    /// `Vec` 后端的两个易退化点：替换必须留在同一槽位（不能"再加一条"），
+    /// `remove` 的 `swap_remove` 必须只搬走目标条目（不能把别的类型弄丢或串值）。
+    #[test]
+    fn replace_and_swap_remove_keep_every_other_entry_intact() {
+        let mut ext = Extensions::new();
+        ext.insert(A(1));
+        ext.insert(B("b"));
+        ext.insert(3u64);
+        ext.insert(A(2));
+        assert_eq!(ext.len(), 3, "同类型重复插入只能覆盖");
+        assert_eq!(ext.get::<A>().unwrap().0, 2);
+
+        assert_eq!(ext.remove::<B>().unwrap().0, "b");
+        assert_eq!(ext.len(), 2);
+        assert_eq!(ext.get::<A>().unwrap().0, 2);
+        assert_eq!(*ext.get::<u64>().unwrap(), 3);
+        assert!(ext.remove::<B>().is_none());
+        assert_eq!(ext.clone().len(), 0, "克隆仍是浅拷贝（不带条目）");
     }
 }

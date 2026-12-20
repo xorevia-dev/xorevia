@@ -130,7 +130,7 @@ impl<K: Eq + Hash + Clone, V> ShardedMap<K, V> {
         let mut victim_rank: Option<B> = None;
         for (k, v) in guard.iter() {
             let r = rank(k, v);
-            if victim_rank.as_ref().map_or(true, |m| r < *m) {
+            if victim_rank.as_ref().is_none_or(|m| r < *m) {
                 victim_rank = Some(r);
                 victim = Some(k.clone());
             }

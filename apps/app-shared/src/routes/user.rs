@@ -16,7 +16,7 @@ pub async fn list(
     let (page, limit) = q.normalized();
     let (items, total) = st
         .users
-        .list(q.offset(), limit as usize, q.keyword.as_deref());
+        .list(q.offset(), limit as usize, q.keyword_truncated());
     Ok(Json(ApiResult::done(Page::new(items, page, limit, total))))
 }
 

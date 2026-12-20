@@ -30,16 +30,22 @@ use std::time::Duration;
 
 use xorevia_core::context::PeerInfo;
 use xorevia_core::http::headers::KnownHeader;
-use xorevia_core::http::parser::{ParserLimits, Scan, scan_head};
+use xorevia_core::http::parser::ParserLimits;
+#[cfg(any(feature = "scgi", feature = "uwsgi", feature = "fastcgi"))]
+use xorevia_core::http::parser::{Scan, scan_head};
 use xorevia_core::http::{Body, Request, Response, Version};
 use xorevia_core::util::addr::split_authority;
 use xorevia_middleware::Next;
 use xorevia_proxy::ProxyError;
+use xorevia_proxy::codec::parse_response_head;
+#[cfg(any(feature = "scgi", feature = "uwsgi", feature = "fastcgi"))]
 use xorevia_proxy::codec::{
-    BodyFraming, ChunkProgress, parse_response_head, plan_response_body, read_chunked,
+    BodyFraming, ChunkProgress, plan_response_body, read_chunked,
 };
 use xorevia_proxy::headers::{ForwardContext, prepare_outbound, sanitize_upstream_response};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+#[cfg(any(feature = "scgi", feature = "uwsgi", feature = "fastcgi"))]
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 #[cfg(feature = "fastcgi")]
@@ -414,6 +420,7 @@ fn fastcgi_record(kind: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(any(feature = "scgi", feature = "uwsgi"))]
 async fn read_http_response(
     sock: &mut TcpStream,
     policy: &GatewayPolicy,
@@ -522,9 +529,11 @@ async fn read_fastcgi_stdout(
     let mut stderr = Vec::new();
     // 恶意/异常上游可一直发"未知 kind、len=0"的记录：stdout/stderr 都不增长
     // （绕开字节上限）、又无 END_REQUEST（不退循环）、且持续有数据到达使
-    // read_exact_timeout 的空闲超时永远不触发。用记录条数硬上限封顶。
+    // 逐次 read_timeout 永不触发。记录条数只是第二道闸；主闸必须是覆盖
+    // 整段读取的累计 deadline，否则 4096 × read_timeout 可把请求钉住数小时。
     // 正常请求记录数远小于此（stdout 按 8MB / 单记录 64KB 算约 128 条）。
     const MAX_FASTCGI_RECORDS: usize = 4096;
+    let deadline = tokio::time::Instant::now() + policy.read_timeout;
     let mut records = 0usize;
     loop {
         if records >= MAX_FASTCGI_RECORDS {
@@ -532,7 +541,7 @@ async fn read_fastcgi_stdout(
         }
         records += 1;
         let mut header = [0u8; 8];
-        read_exact_timeout(sock, &mut header, policy.read_timeout).await?;
+        read_exact_timeout(sock, &mut header, deadline).await?;
         if header[0] != 1 {
             return Err(ProxyError::BadResponse("FastCGI 版本不是 1".into()));
         }
@@ -546,10 +555,10 @@ async fn read_fastcgi_stdout(
             )));
         }
         let mut content = vec![0u8; len];
-        read_exact_timeout(sock, &mut content, policy.read_timeout).await?;
+        read_exact_timeout(sock, &mut content, deadline).await?;
         if padding > 0 {
             let mut skip = vec![0u8; padding];
-            read_exact_timeout(sock, &mut skip, policy.read_timeout).await?;
+            read_exact_timeout(sock, &mut skip, deadline).await?;
         }
         match kind {
             6 => {
@@ -587,9 +596,9 @@ async fn read_fastcgi_stdout(
 async fn read_exact_timeout(
     sock: &mut TcpStream,
     buf: &mut [u8],
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<(), ProxyError> {
-    tokio::time::timeout(timeout, sock.read_exact(buf))
+    tokio::time::timeout_at(deadline, sock.read_exact(buf))
         .await
         .map_err(|_| ProxyError::Timeout("读取 FastCGI 响应超时".into()))?
         .map(|_| ())
@@ -634,6 +643,7 @@ fn parse_gateway_head(
     Ok(parsed)
 }
 
+#[cfg(any(feature = "scgi", feature = "uwsgi"))]
 async fn read_body(
     sock: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -685,6 +695,7 @@ async fn read_body(
     }
 }
 
+#[cfg(any(feature = "scgi", feature = "uwsgi"))]
 async fn fill(
     sock: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -898,7 +909,9 @@ mod tests {
 #[cfg(test)]
 mod gateway_tests {
     use super::*;
+    #[cfg(feature = "scgi")]
     use std::sync::Arc;
+    #[cfg(any(feature = "scgi", feature = "uwsgi", feature = "fastcgi"))]
     use xorevia_core::http::StatusCode;
     use xorevia_middleware::Endpoint;
 
@@ -914,6 +927,7 @@ mod gateway_tests {
         }
     }
 
+    #[cfg(any(feature = "scgi", feature = "uwsgi"))]
     async fn fake_upstream(
         expected: &'static [u8],
         response: &'static [u8],

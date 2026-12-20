@@ -17,7 +17,7 @@
 //!   不在热点上。
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -66,6 +66,9 @@ pub struct Lru<V> {
     /// “检查 used + charge → 淘汰 → 插入”这段 check-then-act。写路径统一先拿
     /// 这把锁，读路径仍只拿分片读锁，热点命中不会因此串行。
     budget: Mutex<()>,
+    /// 分片哈希的随机键：攻击者不能离线算出某个 URL 落到哪一片，
+    /// 因而无法用少量请求定向放逐某一片的热点条目。
+    hasher: std::collections::hash_map::RandomState,
     hits: AtomicU64,
     misses: AtomicU64,
     /// 因超预算而未能入缓存的次数（指标用）
@@ -91,25 +94,21 @@ impl<V> Lru<V> {
             capacity,
             used: AtomicUsize::new(0),
             budget: Mutex::new(()),
+            hasher: std::collections::hash_map::RandomState::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
         }
     }
 
-    fn hash_of(key: &str) -> usize {
-        // `DefaultHasher::new()` 是**固定键**（0,0）的 SipHash：分片号可以被
-        // 离线预测，攻击者可定向把请求集中到单一分片（该分片的 oldest 扫描
-        // 放大为 CPU 开销、热点条目被定向放逐）——抗碰撞洪泛的是 `RandomState`
-        // 的随机键，注释不能再宣称后者。真正的防线在"表内命中仍做完整字符串
-        // 比较"（预测分片号不等于能命中/伪造条目）+ 全局字节预算不受影响。
-        let mut h = std::hash::DefaultHasher::new();
-        key.hash(&mut h);
-        h.finish() as usize
+    fn hash_of(&self, key: &str) -> usize {
+        // 随机键的 SipHash：分片号不可离线预测，也就不能靠集中请求把某个
+        // 分片里的热点条目定向放逐（每片独立 oldest 扫描 + 逐片预算）。
+        self.hasher.hash_one(key) as usize
     }
 
     fn shard_for(&self, key: &str) -> usize {
-        Self::hash_of(key) & self.mask
+        self.hash_of(key) & self.mask
     }
 
     pub fn capacity(&self) -> usize {
@@ -364,11 +363,11 @@ mod tests {
         // 追加记账：used 应从 10 涨到 40，条目仍保留
         assert!(c.recharge("k", 30));
         assert_eq!(c.used(), 40);
-        assert!(c.get(&"k".to_string()).is_some(), "预算内不能淘汰自己");
+        assert!(c.get("k").is_some(), "预算内不能淘汰自己");
         // 再追加到远超预算：分片内没有其他受害者 → 移除自己（句柄仍可用的
         // 语义与 insert 的"硬上限优先"一致）
         assert!(c.recharge("k", 200));
-        assert!(c.get(&"k".to_string()).is_none());
+        assert!(c.get("k").is_none());
         assert!(c.used() <= 100, "超预算时必须淘汰以回到预算内");
         // 条目不存在时的追加：返回 false，记账不变
         assert!(!c.recharge("k", 1));

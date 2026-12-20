@@ -17,6 +17,67 @@
 /** The default server address, matching `xorevia_app_shared::LISTEN_ADDR`. */
 export const DEFAULT_BASE_URL = "http://127.0.0.1:8080";
 
+/** Same 64 MiB read cap the C++ SDK applies; a hostile endpoint must not OOM the caller. */
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+/** 异常中的 URL 不允许带 userinfo 密码/token。 */
+function redactUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) {
+      url.username = "***";
+      url.password = "";
+    }
+    return url.toString();
+  } catch {
+    return "<invalid URL>";
+  }
+}
+
+/** path 不能凭空给同 origin 的请求塞入 userinfo（凭据只来自 operator 的 baseUrl）。 */
+function forbidExtraUserInfo(base: URL, url: URL): void {
+  if (url.username !== base.username || url.password !== base.password) {
+    throw new XoreviaConnectionError(
+      `refusing URL with userinfo not present in the configured baseUrl (${redactUrl(url.toString())})`,
+    );
+  }
+}
+
+/** C0/DEL 在任何 fetch 实现（含注入的自定义 fetch）写出报文前就拒绝。 */
+function rejectControlChars(value: string, what: string): void {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new XoreviaConnectionError(`control character in ${what} (header injection)`);
+    }
+  }
+}
+
+async function readCappedText(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      throw new Error(`response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 /** A non-2xx response from the server, carrying the status code and the server's message. */
 export class XoreviaError extends Error {
   /** HTTP status code. */
@@ -262,7 +323,7 @@ export class XoreviaClient {
       try {
         return new URL(this.baseUrl).protocol;
       } catch {
-        throw new XoreviaConnectionError(`invalid baseUrl: ${this.baseUrl}`);
+        throw new XoreviaConnectionError(`invalid baseUrl: ${redactUrl(this.baseUrl)}`);
       }
     })();
     if (scheme !== "http:" && scheme !== "https:") {
@@ -324,9 +385,15 @@ export class XoreviaClient {
   ): Promise<{ response: Response; text: string }> {
     const url = this.buildUrl(path, opts.query);
     const headers: Record<string, string> = { Accept: "application/json", ...this.defaultHeaders, ...opts.headers };
+    for (const [name, value] of Object.entries(headers)) {
+      rejectControlChars(name, "header name");
+      rejectControlChars(value, `header '${name}'`);
+    }
     // Never follow redirects: a 3xx must surface as an error rather than silently moving the request
     // to a host the caller did not configure. (The Python SDK enforces the same rule.)
-    const init: RequestInit = { method: opts.method ?? "GET", headers, redirect: "error" };
+    const method = opts.method ?? "GET";
+    rejectControlChars(method, "method");
+    const init: RequestInit = { method, headers, redirect: "error" };
 
     if (opts.body !== undefined) {
       headers["Content-Type"] = headers["Content-Type"] ?? "application/json";
@@ -345,12 +412,15 @@ export class XoreviaClient {
       // The timeout must cover the body read too — clearing it the moment the response headers
       // arrive would let a stalled body hold the caller forever (`text()` is not interruptible
       // except through the abort signal tied to this timer).
-      text = await response.text();
+      text = await readCappedText(response);
     } catch (err) {
       // AbortError means the timeout fired; anything else is a transport failure.
       const timedOut = err instanceof Error && err.name === "AbortError";
+      // `url` 可能带 userinfo（同 origin 的 `http://user:token@host/...`），
+      // undici 会因凭据抛错；异常消息必须用脱敏形式，否则 token 进日志/异常平台。
+      const safe = redactUrl(url);
       throw new XoreviaConnectionError(
-        timedOut ? `request to ${url} timed out after ${timeout}ms` : `request to ${url} failed`,
+        timedOut ? `request to ${safe} timed out after ${timeout}ms` : `request to ${safe} failed`,
         err,
       );
     } finally {
@@ -360,6 +430,7 @@ export class XoreviaClient {
   }
 
   private buildUrl(path: string, query?: RequestOptions["query"]): string {
+    rejectControlChars(path, "path/query");
     const base = new URL(this.baseUrl);
     let url: URL;
     if (path.startsWith("http://") || path.startsWith("https://")) {
@@ -369,9 +440,10 @@ export class XoreviaClient {
       url = new URL(path);
       if (url.origin !== base.origin) {
         throw new XoreviaConnectionError(
-          `refusing absolute URL for origin ${url.origin}: client is bound to ${base.origin}`,
+          `refusing absolute URL for origin ${redactUrl(url.origin)}: client is bound to ${redactUrl(base.origin)}`,
         );
       }
+      forbidExtraUserInfo(base, url);
     } else {
       url = new URL(`${this.baseUrl}${path}`);
       // The relative branch has the same forgery surface as the absolute one: WHATWG parsing
@@ -380,9 +452,10 @@ export class XoreviaClient {
       // Whatever shape the path takes, the built URL must still land on the configured origin.
       if (url.origin !== base.origin) {
         throw new XoreviaConnectionError(
-          `refusing path that resolves to origin ${url.origin}: client is bound to ${base.origin}`,
+          `refusing path that resolves to origin ${redactUrl(url.origin)}: client is bound to ${redactUrl(base.origin)}`,
         );
       }
+      forbidExtraUserInfo(base, url);
     }
     if (query) {
       for (const [k, v] of Object.entries(query)) {

@@ -21,9 +21,12 @@
 //! ## 安全模型(与 `xorevia-panel` 的 PanelGuard 同源)
 //!
 //! 端点内建回环守卫:只看**直连对端**(`peer_ip`,不吃 `X-Forwarded-For`)、
-//! 拿不到对端一律拒绝(fail-closed);配置了令牌(`Mcp::with_token`,随
-//! 独立版 `[panel] token` 传入)还要答对 `Authorization: Bearer` 才放行,
-//! 常量时间比对。MCP 是文件的 AI 操作面,与面板同级;远程使用请走 SSH 隧道。
+//! 拿不到对端一律拒绝(fail-closed);显式开启时必须配置令牌(`Mcp::with_token`,随
+//! 独立版 `[mcp].token` 传入),并答对 `Authorization: Bearer` 才放行,
+//! 常量时间比对。令牌层另有**猜测节流**(与面板登录限速同口径的 trial-slot 语义):
+//! 连续 5 次错误锁 60 秒,锁定期内每 60 秒放行一次验证——错误续锁(攻击者被压到
+//! 约 1 次/分钟),正确令牌清桶,合法客户端最多等一个窗口,不依赖攻击者恰好停手。
+//! MCP 是文件的 AI 操作面,与面板同级;远程使用请走 SSH 隧道。
 //!
 //! ## 边界(登记,后续可加)
 //!
@@ -43,14 +46,16 @@ pub mod jsonrpc;
 pub mod protocol;
 pub mod session;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use xorevia_core::context::BoxFuture;
 use xorevia_core::error::AppError;
 use xorevia_core::http::{Body, IntoResponse, KnownHeader, Method, Request, Response, StatusCode};
 use xorevia_handler::Handler;
+use xorevia_telemetry::{Level, log};
 use serde_json::{Value, json};
 
 use jsonrpc::{
@@ -188,6 +193,8 @@ pub struct Mcp {
     allowed_hosts: Arc<[Arc<str>]>,
     /// 每个服务端实例独享的会话表，克隆时共享。
     sessions: Arc<session::SessionTable>,
+    /// 令牌猜测节流表，克隆时共享（与 `sessions` 同口径：一个实例一套状态）。
+    throttle: Arc<Throttle>,
 }
 
 impl Mcp {
@@ -203,6 +210,7 @@ impl Mcp {
             token: None,
             allowed_hosts: Vec::<Arc<str>>::new().into(),
             sessions: Arc::new(session::SessionTable::new(session::DEFAULT_MAX_SESSIONS)),
+            throttle: Arc::new(Throttle::default()),
         }
     }
 
@@ -310,6 +318,18 @@ impl Mcp {
                 .into_response(),
             );
         }
+        // 对端来自 PROXY 头就不再是"直连回环"：与面板同口径的运行时兜底，
+        // 防止内嵌宿主把 MCP 挂在 proxy_protocol 监听上。
+        if req
+            .extensions()
+            .get::<xorevia_core::context::ProxyProtocolPeer>()
+            .is_some_and(|m| m.0)
+        {
+            return Some(
+                AppError::Forbidden("MCP 端点不接受经 PROXY protocol 改写的对端".into())
+                    .into_response(),
+            );
+        }
         // Host 是 DNS rebinding 时唯一仍保留真实域名的字段；判定口径与
         // PanelGuard 一致：缺 Host 的内部派发放行，非法/非白名单 Host 拒绝。
         if !self.host_allowed(req.headers()) {
@@ -320,7 +340,10 @@ impl Mcp {
         }
         // 浏览器跨站 fetch 必带 Origin；`null`、非 http(s) 与非白名单来源拒绝。
         if let Some(origin) = req.headers().get_str("origin").map(|v| v.into_owned())
-            && !self.origin_allowed(&origin)
+            && !self.origin_allowed(
+                &origin,
+                req.headers().get_str(KnownHeader::Host.as_str()).as_deref(),
+            )
         {
             return Some(
                 AppError::Forbidden("MCP 端点拒绝跨站 Origin（DNS rebinding 防护）".into())
@@ -328,6 +351,14 @@ impl Mcp {
             );
         }
         if let Some(expected) = &self.token {
+            // 猜测节流（trial-slot，见模块文档）：锁定且未到试饮窗口 → 429。
+            // 放行时消费一个窗口，之后无论对错 60 秒内不再放行。
+            let peer = Throttle::peer_key(req);
+            if let Some(retry_after_secs) = self.throttle.check(&peer) {
+                return Some(
+                    AppError::TooManyRequests { retry_after_secs }.to_response(),
+                );
+            }
             // 头值是不可信输入:get_str 对非 UTF-8 返回 None;先转 owned 再拆
             // scheme,避免 Cow 的借用从临时值里漏出去。
             let presented = req
@@ -340,6 +371,7 @@ impl Mcp {
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
                 .is_some_and(|(_, rest)| ct_eq(rest.trim().as_bytes(), expected.as_bytes()));
             if !ok {
+                self.throttle.failure(&peer);
                 return Some(
                     Response::with_status(StatusCode::UNAUTHORIZED)
                         .header("www-authenticate", "Bearer")
@@ -350,6 +382,8 @@ impl Mcp {
                         .body(b"401 Unauthorized: MCP token required\n".to_vec()),
                 );
             }
+            // 正确令牌清桶：合法客户端不因之前的误输被锁
+            self.throttle.success(&peer);
         }
         None
     }
@@ -377,9 +411,13 @@ impl Mcp {
             .any(|allowed| allowed.eq_ignore_ascii_case(host))
     }
 
-    /// Origin 只接受无路径的 http(s) authority，主机命中同一份 Host 白名单。
+    /// Origin 只接受无路径的 http(s) authority，主机命中同一份 Host 白名单，
+    /// 且必须与本次请求的 Host **同源到端口**——口径与 PanelGuard 一致。
+    /// 只查白名单不绑 Host 会让 `http://localhost:3000` 的页面带着合法令牌
+    /// 调 `localhost:8080/api/mcp` 并操作文件；Strict Cookie 不按端口隔离，
+    /// 跨端口就是跨源。
     /// `split_authority` 同时修掉 IPv6 无端口解析：`http://[::1]` 不会被切成 `"["`。
-    fn origin_allowed(&self, origin: &str) -> bool {
+    fn origin_allowed(&self, origin: &str, host_header: Option<&str>) -> bool {
         let Some((scheme, rest)) = origin.split_once("://") else {
             return false; // 含 `null`
         };
@@ -389,8 +427,21 @@ impl Mcp {
         if rest.contains(['/', '?', '#', '@']) {
             return false;
         }
-        xorevia_core::util::addr::split_authority(rest)
-            .is_some_and(|authority| self.host_in_allowlist(authority.host))
+        let Some(host_header) = host_header else {
+            return false;
+        };
+        let Some(origin_authority) = xorevia_core::util::addr::split_authority(rest) else {
+            return false;
+        };
+        let Some(host_authority) = xorevia_core::util::addr::split_authority(host_header.trim())
+        else {
+            return false;
+        };
+        origin_authority
+            .host
+            .eq_ignore_ascii_case(host_authority.host)
+            && origin_authority.port == host_authority.port
+            && self.host_in_allowlist(origin_authority.host)
     }
 
     fn session_ok(&self, req: &Request) -> bool {
@@ -425,6 +476,16 @@ impl Mcp {
     }
 
     fn handle_delete(&self, req: &Request) -> Response {
+        // DELETE 只能终止请求自带的、尚未过期的会话。不放行"只知道一个泄露
+        // 的 session id 就能把别人踢下线"的路径：那是会话 DoS，不是客户端
+        // 主动退出（POST 路径上的 session_ok 闸门此前只覆盖了通知/方法）。
+        if !self.session_ok(req) {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body(Bytes::from_static(
+                    b"MCP session required or expired for DELETE\n",
+                ));
+        }
         if let Some(sid) = Self::take_session(req) {
             self.sessions.terminate(&sid);
         }
@@ -711,6 +772,139 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+// ------------------------------------------------------------------ 令牌猜测节流
+
+/// 与面板登录限速同口径的常量（trial-slot 语义，见模块文档）。
+const TOKEN_MAX_FAILS: u32 = 5;
+const TOKEN_LOCK_SECS: u64 = 60;
+const TOKEN_TRIAL_SECS: u64 = 60;
+/// 失败史 GC 窗口：与锁定上限同长，15 分钟无失败 = 重新开始。
+const TOKEN_FAIL_HISTORY_SECS: u64 = 15 * 60;
+const TOKEN_MAX_PEERS: usize = 4096;
+
+#[derive(Debug)]
+struct TokenAttempt {
+    fails: u32,
+    until_ms: i64,
+    /// 锁定期内下一次"试饮"放行时刻。
+    next_trial_ms: i64,
+    last_fail_ms: i64,
+}
+
+/// 令牌猜测节流表：一个 `Mcp` 实例一套（克隆共享，与 `SessionTable` 同口径）。
+///
+/// 与面板 `xorevia-panel::auth` 的登录限速是**同一形态的两份实现**（组件包互不
+/// 依赖，各自持有一份是既有的隔离模式）——两边必须一起修，见模块文档：
+/// 1. 失败史按 [`TOKEN_FAIL_HISTORY_SECS`] 保留，串行连错 5 次同样触发锁定；
+/// 2. 锁定期内每 [`TOKEN_TRIAL_SECS`] 秒放行一次验证（错误续锁、正确清桶）。
+#[derive(Debug, Default)]
+struct Throttle {
+    map: Mutex<HashMap<String, TokenAttempt>>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl Throttle {
+    /// 取对端键；拿不到地址用固定键，避免退化成"不限速"。
+    /// 全部回环形态折叠成一个键（与面板 auth 同口径），避免本地攻击者
+    /// 靠 127.0.0.1 / ::1 / v4-mapped 交替重试拿到多份失败预算。
+    fn peer_key(req: &Request) -> String {
+        match req.peer_ip() {
+            Some(ip) if ip.is_loopback() => "loopback".to_string(),
+            Some(ip) => ip.to_string(),
+            None => "-".to_string(),
+        }
+    }
+
+    /// 放行返回 `None`；拒绝返回 `Retry-After` 秒数。
+    ///
+    /// 锁中毒时 fail-open（宁可少一层限速也不把合法客户端锁死）但必须留痕
+    /// （审计 L-13：静默跳过 = 限速失效对运维完全不可观测）。
+    fn check(&self, peer: &str) -> Option<u64> {
+        let now = now_ms();
+        let Ok(mut map) = self.map.lock() else {
+            log(
+                Level::Warn,
+                "mcp-throttle",
+                "令牌节流表锁被污染：本次校验跳过限速（fail-open）",
+            );
+            return None;
+        };
+        // 失败史必须跨请求存活（否则串行尝试的下一次检查把 fails 归零，锁永远触发不了）
+        map.retain(|_, a| {
+            a.until_ms > now
+                || now.saturating_sub(a.last_fail_ms) < TOKEN_FAIL_HISTORY_SECS as i64 * 1000
+        });
+        if map.len() >= TOKEN_MAX_PEERS && !map.contains_key(peer) {
+            return Some(1);
+        }
+        let entry = map.entry(peer.to_string()).or_insert(TokenAttempt {
+            fails: 0,
+            until_ms: 0,
+            next_trial_ms: 0,
+            last_fail_ms: 0,
+        });
+        let locked = entry.until_ms > now;
+        if locked && now < entry.next_trial_ms {
+            return Some(((entry.next_trial_ms - now) / 1000).max(1) as u64);
+        }
+        if locked {
+            // 消费试饮窗口：本次验证（无论对错）后 60 秒内不再放行
+            entry.next_trial_ms = now.saturating_add(TOKEN_TRIAL_SECS as i64 * 1000);
+        }
+        None
+    }
+
+    fn failure(&self, peer: &str) {
+        let now = now_ms();
+        let Ok(mut map) = self.map.lock() else {
+            log(
+                Level::Warn,
+                "mcp-throttle",
+                "令牌节流表锁被污染：本次失败未记账（fail-open）",
+            );
+            return;
+        };
+        let entry = map.entry(peer.to_string()).or_insert(TokenAttempt {
+            fails: 0,
+            until_ms: 0,
+            next_trial_ms: 0,
+            last_fail_ms: 0,
+        });
+        entry.fails += 1;
+        entry.last_fail_ms = now;
+        if entry.fails >= TOKEN_MAX_FAILS {
+            let over = entry.fails - TOKEN_MAX_FAILS;
+            let lock_secs = TOKEN_LOCK_SECS
+                .saturating_mul(1u64 << over.min(8))
+                .min(TOKEN_FAIL_HISTORY_SECS);
+            entry.until_ms = now.saturating_add((lock_secs * 1000) as i64);
+            // 锁定开始/续期都推后试饮窗口：否则锁定瞬间白送一次猜测
+            entry.next_trial_ms = now.saturating_add(TOKEN_TRIAL_SECS as i64 * 1000);
+        }
+    }
+
+    fn success(&self, peer: &str) {
+        match self.map.lock() {
+            Ok(mut map) => {
+                map.remove(peer);
+            }
+            Err(_) => {
+                log(
+                    Level::Warn,
+                    "mcp-throttle",
+                    "令牌节流表锁被污染：成功清零未能执行（fail-open）",
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +972,26 @@ mod tests {
         r
     }
 
+    #[test]
+    fn throttle_collapses_every_loopback_spelling_into_one_key() {
+        let make = |raw: &str| {
+            let mut r = Request::build(
+                Method::Get,
+                "/api/mcp",
+                HeaderMap::new(),
+                Body::empty(),
+            )
+            .unwrap();
+            r.set_remote_addr(raw.parse().unwrap());
+            r
+        };
+        let key = Throttle::peer_key(&make("127.0.0.1:1"));
+        assert_eq!(key, Throttle::peer_key(&make("127.0.0.2:2")));
+        assert_eq!(key, Throttle::peer_key(&make("[::1]:3")));
+        assert_eq!(key, Throttle::peer_key(&make("[::ffff:127.0.0.1]:4")));
+        assert_ne!(key, Throttle::peer_key(&make("203.0.113.7:5")));
+    }
+
     async fn call(mcp: &Mcp, req: Request) -> (StatusCode, Value, Option<String>) {
         let resp = <Mcp as Handler<(), (), Response>>::call(mcp, req, ()).await;
         let sid = resp
@@ -832,6 +1046,13 @@ mod tests {
         // 没有对端信息(嵌入宿主直发)也必须拒绝,不能变成无条件放行
         let (status, _, _) = call(&mcp, post(body, None, None)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        // 对端来自 PROXY 头时，即便声明的地址是回环也不能当作直连回环
+        let mut proxied = post(body, None, Some("127.0.0.1:5000"));
+        proxied
+            .extensions_mut()
+            .insert(xorevia_core::context::ProxyProtocolPeer(true));
+        let (status, _, _) = call(&mcp, proxied).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "PROXY 改写的对端必须拒绝");
     }
 
     /// DNS rebinding：恶意网页把域名重绑到 127.0.0.1 后，跨站 fetch 一定带
@@ -852,19 +1073,27 @@ mod tests {
             let (status, _, _) = call(&mcp, req).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "跨站 Origin 必须拒绝: {bad}");
         }
-        // 本地来源与不带 Origin 的非浏览器客户端保持可用
-        for ok in [
-            "http://localhost:3000",
-            "http://127.0.0.1:8080",
-            "http://[::1]:8080",
-            "http://[::1]",
-            "http://[::ffff:127.0.0.1]",
+        // 本地来源必须与本次请求的 Host 同源到端口；scheme 不要求一致。
+        for (ok, host) in [
+            ("http://localhost:3000", "localhost:3000"),
+            ("http://127.0.0.1:8080", "127.0.0.1:8080"),
+            ("http://[::1]:8080", "[::1]:8080"),
+            ("http://[::1]", "[::1]"),
+            ("http://[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]"),
         ] {
             let mut req = post(body, None, Some("127.0.0.1:5000"));
             req.headers_mut().insert("origin", ok);
+            req.headers_mut().insert("host", host);
             let (status, _, _) = call(&mcp, req).await;
-            assert_ne!(status, StatusCode::FORBIDDEN, "本地 Origin 应放行: {ok}");
+            assert_ne!(status, StatusCode::FORBIDDEN, "本地同源 Origin 应放行: {ok}");
         }
+        // 同主机不同端口也是跨源：Strict Cookie 不按端口隔离，必须与 PanelGuard 同口径拒绝。
+        let mut req = post(body, None, Some("127.0.0.1:5000"));
+        req.headers_mut().insert("origin", "http://localhost:3000");
+        req.headers_mut().insert("host", "localhost:8080");
+        let (status, _, _) = call(&mcp, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "跨端口 Origin 必须拒绝");
+        // 无 Origin 的非浏览器客户端保持可用（SSH 隧道 / curl）。
         let (status, _, _) = call(&mcp, post(body, None, Some("127.0.0.1:5000"))).await;
         assert_ne!(status, StatusCode::FORBIDDEN, "无 Origin 的本机调用应放行");
     }
@@ -889,8 +1118,9 @@ mod tests {
         }
         let mut req = post(body, None, Some("127.0.0.1:5000"));
         req.headers_mut().insert("host", "panel.example.com:8080");
+        // Origin 必须与 Host 同源到端口：旧实现只查白名单，端口不一致也会放行。
         req.headers_mut()
-            .insert("origin", "https://panel.example.com");
+            .insert("origin", "https://panel.example.com:8080");
         let (status, _, _) = call(&mcp, req).await;
         assert_eq!(status, StatusCode::OK, "显式白名单 Host/Origin 应放行");
 
@@ -971,6 +1201,54 @@ mod tests {
         assert_ne!(status, StatusCode::FORBIDDEN);
     }
 
+    /// 审计 M-4:连续错令牌必须锁定,且锁定期内**串行**尝试也被节流
+    /// (旧实现无任何节流,回环内任意进程可全速撞 `Mcp::with_token` 的令牌)。
+    #[tokio::test]
+    async fn repeated_wrong_tokens_are_throttled_then_locked() {
+        let mcp = demo().with_token(Arc::from("t0k3n"));
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let wrong = |mcp: &Mcp, auth: &str| {
+            let mcp = mcp.clone();
+            let auth = auth.to_string();
+            async move {
+                let mut req = post(body, None, Some("127.0.0.1:5000"));
+                req.headers_mut()
+                    .insert(KnownHeader::Authorization.as_str(), auth.as_str());
+                let (status, _, _) = call(&mcp, req).await;
+                status
+            }
+        };
+        for i in 0..TOKEN_MAX_FAILS {
+            let status = wrong(&mcp, "Bearer bad").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "第 {} 次应 401", i + 1);
+        }
+        // 第 6 次:锁定生效 → 429 + Retry-After(即使令牌正确也不放行——
+        // 否则攻击者锁定后仍可全速试对正确令牌)
+        let mut req = post(body, None, Some("127.0.0.1:5000"));
+        req.headers_mut()
+            .insert(KnownHeader::Authorization.as_str(), "Bearer t0k3n");
+        let resp = <Mcp as Handler<(), (), Response>>::call(&mcp, req, ()).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            resp.headers().get_str("retry-after").is_some(),
+            "429 必须带 Retry-After"
+        );
+        // 试饮窗口到期(直接拨表,等价于 60 秒后):正确令牌必须能进并清桶
+        {
+            let mut map = mcp.throttle.map.lock().expect("节流表锁");
+            map.get_mut("loopback").expect("锁定记录应在").next_trial_ms = 0;
+        }
+        let mut req = post(body, None, Some("127.0.0.1:5000"));
+        req.headers_mut()
+            .insert(KnownHeader::Authorization.as_str(), "Bearer t0k3n");
+        let (status, _, _) = call(&mcp, req).await;
+        assert_eq!(status, StatusCode::OK, "试饮窗口内的正确令牌应放行");
+        assert!(
+            mcp.throttle.map.lock().expect("节流表锁").is_empty(),
+            "成功必须清桶"
+        );
+    }
+
     #[tokio::test]
     async fn parse_errors_and_batches_follow_the_spec() {
         let mcp = demo();
@@ -1008,6 +1286,32 @@ mod tests {
             "jsonrpc 字段必须是 2.0"
         );
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_a_live_session_it_owns() {
+        let mcp = demo();
+        let sid = init_and_get_session(&mcp).await;
+        // 缺会话头与伪造 id 都不能终止他人会话
+        for bad in [None, Some("not-a-real-session-id")] {
+            let mut h = HeaderMap::new();
+            if let Some(s) = bad {
+                h.insert(SESSION_HEADER, s);
+            }
+            let mut del = Request::build(Method::Delete, "/api/mcp", h, Body::empty()).unwrap();
+            del.set_remote_addr("127.0.0.1:5000".parse().unwrap());
+            let resp = <Mcp as Handler<(), (), Response>>::call(&mcp, del, ()).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(mcp.sessions.validate(&sid, mcp.session_ttl));
+        }
+        // 会话本人退出仍然 204
+        let mut h = HeaderMap::new();
+        h.insert(SESSION_HEADER, sid.as_str());
+        let mut del = Request::build(Method::Delete, "/api/mcp", h, Body::empty()).unwrap();
+        del.set_remote_addr("127.0.0.1:5000".parse().unwrap());
+        let resp = <Mcp as Handler<(), (), Response>>::call(&mcp, del, ()).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!mcp.sessions.validate(&sid, mcp.session_ttl));
     }
 
     #[tokio::test]

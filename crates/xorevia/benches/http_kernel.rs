@@ -8,6 +8,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use serde::Deserialize;
 use xorevia::http::encoder::{self, EncodeCtx};
 use xorevia::http::headers::{HeaderMap, HeaderName, KnownHeader};
 use xorevia::http::parser::{self, ParserLimits};
@@ -15,7 +16,6 @@ use xorevia::http::{Method, Response, Uri, Version};
 use xorevia::util::query_de;
 use xorevia::util::str as ustr;
 use xorevia::util::{buf, clock};
-use serde::Deserialize;
 
 /// 贴近真实的浏览器 GET 头部（含 percent 转义的中文查询串）。
 const GET_HEAD: &[u8] =
@@ -56,6 +56,8 @@ fn main() {
     // 只有同轮数字之比才能作为优化收益的证据。
     let legacy_token_ns: f64;
     let pooled_token_ns: f64;
+    let ext_hash_ns: f64;
+    let ext_vec_ns: f64;
     let alloc24_ns: f64;
     let alloc256_ns: f64;
     let format_date_ns: f64;
@@ -295,6 +297,67 @@ fn main() {
         },
     );
 
+    // 头部较多时，`prepare` 会覆盖 Content-Length / Connection / Date；
+    // 若 insert 为确认“是否多值”每次扫全表，这里会随头数线性变慢。
+    {
+        let mut crowded = resp();
+        for (i, k) in [
+            KnownHeader::AcceptRanges,
+            KnownHeader::AccessControlRequestHeaders,
+            KnownHeader::AccessControlRequestMethod,
+            KnownHeader::Allow,
+            KnownHeader::CacheControl,
+            KnownHeader::ContentDisposition,
+            KnownHeader::ContentEncoding,
+            KnownHeader::ContentRange,
+            KnownHeader::Etag,
+            KnownHeader::KeepAlive,
+            KnownHeader::LastModified,
+            KnownHeader::Location,
+            KnownHeader::Referer,
+            KnownHeader::RetryAfter,
+            KnownHeader::Trailer,
+            KnownHeader::Vary,
+            KnownHeader::XContentTypeOptions,
+            KnownHeader::XRequestId,
+            KnownHeader::XRateLimitLimit,
+            KnownHeader::XRateLimitRemaining,
+            KnownHeader::XRateLimitReset,
+            KnownHeader::XXssProtection,
+        ]
+        .iter()
+        .enumerate()
+        {
+            crowded.headers_mut().insert(*k, format!("v{i}"));
+        }
+        crowded
+            .headers_mut()
+            .insert(KnownHeader::Date, "Wed, 10 Dec 2026 00:00:00 GMT");
+        run(
+            "HeaderMap：22 头中覆盖既有 Date（位标记快路径）",
+            5_000_000,
+            4,
+            || {
+                black_box(
+                    crowded
+                        .headers_mut()
+                        .insert(KnownHeader::Date, "Thu, 11 Dec 2026 00:00:00 GMT"),
+                );
+            },
+        );
+        run(
+            "encoder::prepare（22 个既有响应头）",
+            2_000_000,
+            120,
+            || {
+                let ctx = EncodeCtx::new(&Method::Get, Version::Http11, true);
+                let p = encoder::prepare(&mut crowded, &ctx);
+                black_box(p.framing);
+                black_box(p.must_close);
+            },
+        );
+    }
+
     // 响应侧整条同步热路径（构造 → prepare → build_head → 归还缓冲）：
     // 一个最小 `/json` 请求里内核真正干的活。写出本身只是 memcpy + syscall，
     // 每请求的**分配**全在这三段里，所以计时也只圈这三段。
@@ -319,7 +382,30 @@ fn main() {
     }
 
     run(
-        "Uri::path_and_query（重定向串拼装）",
+        "i18n::translate（固定错误消息 + 完整回退链）",
+        1_000_000,
+        18,
+        || {
+            black_box(xorevia::i18n::translate(black_box("error.not_found")));
+        },
+    );
+
+    run(
+        "Uri::path_and_query 旧 format! 实现（同轮对照）",
+        2_000_000,
+        40,
+        || {
+            fn legacy(u: &xorevia::http::Uri) -> String {
+                match u.query() {
+                    Some(q) => format!("{}?{}", u.path(), q),
+                    None => u.path().to_string(),
+                }
+            }
+            black_box(legacy(black_box(&uri)));
+        },
+    );
+    run(
+        "Uri::path_and_query 预分配拼接（重定向串拼装）",
         2_000_000,
         40,
         || {
@@ -332,12 +418,28 @@ fn main() {
     {
         use xorevia::static_files::mime_db;
         run(
-            "mime_db::content_type_for（扩展名查表）",
+            "mime_db::content_type_for（扩展名查表 + 精确拼接）",
             2_000_000,
             24,
             || {
                 let o = mime_db::content_type_for(black_box("/assets/app.a1b2c3.js"), &[]);
                 black_box(o);
+            },
+        );
+        run(
+            "mime_db::content_type_for（旧 format! 同轮对照）",
+            2_000_000,
+            24,
+            || {
+                fn legacy(path: &str) -> String {
+                    let ext = mime_db::extension_of(path).unwrap_or("");
+                    match mime_db::lookup(ext) {
+                        Some(e) if e.text => format!("{}; charset=utf-8", e.mime),
+                        Some(e) => e.mime.to_string(),
+                        None => mime_db::DEFAULT_MIME.to_string(),
+                    }
+                }
+                black_box(legacy(black_box("/assets/app.a1b2c3.js")));
             },
         );
         run(
@@ -408,6 +510,89 @@ fn main() {
                 black_box(req.is_upgrade());
             },
         );
+    }
+
+    // ---- 每请求类型映射（请求上下文的 `Extensions`）----
+    // 每请求写 4~8 次、读十几次，条目数极少。这里把**改造前的 HashMap 后端**
+    // 作为同轮对照：两条用例各建一个新容器（真实请求就是新容器），
+    // 数字之比即收益，不受跨轮 ±25% 波动影响。也排在最后：两条都重度分配。
+    {
+        use std::any::{Any, TypeId};
+        use std::collections::HashMap;
+
+        use xorevia::util::extensions::Extensions;
+
+        struct A(u64);
+        struct B(u64);
+        struct C(u64);
+        struct D(u64);
+        struct E(u64);
+        struct F(u64);
+
+        /// 改造前的实现（`HashMap<TypeId, Box<dyn Any>>`），仅作同轮对照。
+        #[derive(Default)]
+        struct HashExtensions {
+            map: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+        }
+
+        impl HashExtensions {
+            fn insert<T: Send + Sync + 'static>(&mut self, val: T) {
+                self.map.insert(TypeId::of::<T>(), Box::new(val));
+            }
+
+            fn get<T: 'static>(&self) -> Option<&T> {
+                self.map
+                    .get(&TypeId::of::<T>())
+                    .and_then(|b| b.downcast_ref::<T>())
+            }
+
+            fn remove<T: 'static>(&mut self) {
+                self.map.remove(&TypeId::of::<T>());
+            }
+        }
+
+        // 6 次写 + 8 次读 + 1 次删除：连接层（PeerInfo / TlsEstablished /
+        // ProxyProtocolPeer）、中间件（请求 ID / 计时 / 登录用户）、路由
+        // （命中位置 / 路径参数容器）的典型规模。
+        let hash_ns = run("Extensions 旧实现（HashMap 后端，同轮对照）", 200_000, 48, || {
+            let mut ext = HashExtensions::default();
+            ext.insert(A(1));
+            ext.insert(B(2));
+            ext.insert(C(3));
+            ext.insert(D(4));
+            ext.insert(E(5));
+            ext.insert(F(6));
+            let mut acc = ext.get::<A>().map_or(0, |v| v.0);
+            acc += ext.get::<B>().map_or(0, |v| v.0);
+            acc += ext.get::<C>().map_or(0, |v| v.0);
+            acc += ext.get::<D>().map_or(0, |v| v.0);
+            acc += ext.get::<E>().map_or(0, |v| v.0);
+            acc += ext.get::<F>().map_or(0, |v| v.0);
+            acc += ext.get::<A>().map_or(0, |v| v.0);
+            acc += ext.get::<D>().map_or(0, |v| v.0);
+            ext.remove::<C>();
+            black_box(acc);
+        });
+        ext_hash_ns = hash_ns;
+        ext_vec_ns = run("Extensions（紧凑 Vec 后端，同轮）", 200_000, 48, || {
+            let mut ext = Extensions::new();
+            ext.insert(A(1));
+            ext.insert(B(2));
+            ext.insert(C(3));
+            ext.insert(D(4));
+            ext.insert(E(5));
+            ext.insert(F(6));
+            let mut acc = ext.get::<A>().map_or(0, |v| v.0);
+            acc += ext.get::<B>().map_or(0, |v| v.0);
+            acc += ext.get::<C>().map_or(0, |v| v.0);
+            acc += ext.get::<D>().map_or(0, |v| v.0);
+            acc += ext.get::<E>().map_or(0, |v| v.0);
+            acc += ext.get::<F>().map_or(0, |v| v.0);
+            acc += ext.get::<A>().map_or(0, |v| v.0);
+            acc += ext.get::<D>().map_or(0, |v| v.0);
+            ext.remove::<C>();
+            black_box(acc);
+        });
     }
 
     // ---- 每请求常量头部值 + 分配代价标尺 ----
@@ -491,6 +676,12 @@ fn main() {
     println!(
         "  prepare：{:.1} ns（其中补头已不再触碰缓冲池、不再格式化日期）",
         prepare_ns
+    );
+    println!(
+        "  Extensions：HashMap 后端 {:.1} ns → 紧凑 Vec 后端 {:.1} ns（{:.2}×，每请求 6 写 + 8 读 + 1 删；条目数不变、API 不变）",
+        ext_hash_ns,
+        ext_vec_ns,
+        ext_hash_ns / ext_vec_ns.max(1.0)
     );
 
     println!("\n提示：MB/s 按\"单次操作触及的字节数\"估算，用于横向对比，不是网卡吞吐。");

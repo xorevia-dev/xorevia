@@ -36,6 +36,8 @@
 //!   路径改写语义，不能伪装成同一个开关；需要时在业务层自行生成临时 URL。
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use xorevia_core::context::{BoxFuture, PeerInfo, RequestIdValue, TlsEstablished};
 use xorevia_core::http::{Request, Response, StatusCode};
@@ -123,6 +125,11 @@ pub struct SecureLink {
     prefix: Option<String>,
     invalid_status: StatusCode,
     expired_status: StatusCode,
+    /// 本次进程见过的最大 `now`（秒）。中间件取时间时 clamp 到该峰值——
+    /// 时钟回拨不能让已过期的链接"复活"（审计 L-5：过期判断依赖绝对 Unix 秒，
+    /// NTP 校正/手动改 clock 都可能把时间往回拨，回拨多少秒就多放行多少秒）。
+    /// `Arc` 共享：`SecureLink` 克隆出的层与变量来源共用同一峰值。
+    peak_now_secs: Arc<AtomicI64>,
 }
 
 impl fmt::Debug for SecureLink {
@@ -162,6 +169,7 @@ impl SecureLink {
             prefix: None,
             invalid_status: StatusCode::FORBIDDEN,
             expired_status: StatusCode::GONE,
+            peak_now_secs: Arc::new(AtomicI64::new(0)),
         })
     }
 
@@ -178,6 +186,7 @@ impl SecureLink {
             prefix: None,
             invalid_status: StatusCode::FORBIDDEN,
             expired_status: StatusCode::GONE,
+            peak_now_secs: Arc::new(AtomicI64::new(0)),
         })
     }
 
@@ -230,6 +239,12 @@ impl SecureLink {
 
     /// 按请求事实校验一次。
     pub fn evaluate(&self, facts: &Facts) -> LinkEvaluation {
+        self.evaluate_at(facts, None)
+    }
+
+    /// `now_override` 供变量入口传入已经单调化的时间；公开 `evaluate` 仍保持
+    /// 原有的"直接使用 Facts / 当前时钟"语义，不在单次校验里改全局峰值。
+    fn evaluate_at(&self, facts: &Facts, now_override: Option<u64>) -> LinkEvaluation {
         let raw = self.expression.render(facts, &|_| None);
         let Some((token, expires_text)) = split_expression(&raw) else {
             return LinkEvaluation {
@@ -264,11 +279,13 @@ impl SecureLink {
             };
         }
 
-        let now = if facts.now_secs > 0 {
-            facts.now_secs as u64
-        } else {
-            clock::now_secs().max(0) as u64
-        };
+        let now = now_override.unwrap_or_else(|| {
+            if facts.now_secs > 0 {
+                facts.now_secs as u64
+            } else {
+                clock::now_secs().max(0) as u64
+            }
+        });
         LinkEvaluation {
             state: if expires < now {
                 LinkState::Expired
@@ -286,7 +303,15 @@ impl NamedSource for SecureLink {
     }
 
     fn value(&self, name: &str, facts: &Facts) -> Option<String> {
-        let eval = self.evaluate(facts);
+        // 变量可能由下游 header/access-log 直接求值，不能只在前置中间件里 clamp；
+        // 否则时钟回拨后 `$secure_link` 仍可能把已过期链接写成有效。
+        let observed = if facts.now_secs > 0 {
+            facts.now_secs
+        } else {
+            clock::now_secs()
+        };
+        let now = self.clamp_now(observed).max(0) as u64;
+        let eval = self.evaluate_at(facts, Some(now));
         match name {
             "secure_link" => Some(eval.state.as_str().to_string()),
             "secure_link_expires" => Some(eval.expires.unwrap_or_default()),
@@ -307,7 +332,11 @@ where
                     return next.run(req).await;
                 }
             }
-            let facts = facts_of(&req);
+            let mut facts = facts_of(&req);
+            // 时钟回拨保护（审计 L-5）：now 只增不减，已过期的链接不会因
+            // NTP 校正/手动改表而"复活"。单测直接注入 Facts 走 evaluate，
+            // 不经过这里——只有真实请求路径吃 clamp。
+            facts.now_secs = self.clamp_now(facts.now_secs);
             match self.evaluate(&facts).state {
                 LinkState::Valid => next.run(req).await,
                 LinkState::Expired => Response::builder().status(self.expired_status).finish(),
@@ -321,21 +350,35 @@ where
     }
 }
 
+impl SecureLink {
+    /// 把 `now` clamp 到本进程见过的峰值（单调化）。
+    ///
+    /// 峰值用 `fetch_max` 原子抬升：并发请求下不会互相回退。回拨后第一次
+    /// 请求仍用旧峰值判定——宁可把"回拨期间本该过期的链接"继续判过期
+    /// （保守方向），也绝不放行已过期的链接。
+    fn clamp_now(&self, now: i64) -> i64 {
+        let peak = self.peak_now_secs.fetch_max(now, Ordering::Relaxed);
+        now.max(peak)
+    }
+}
+
 fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     if prefix.is_empty() || prefix == "/" {
         return true;
     }
-    // ASCII 大小写折叠比较：Windows/macOS 的文件系统大小写不敏感，
-    // 字节级前缀匹配挡不住 `/DOWNLOAD/x`（签名只保护 `/download`）——
-    // 静态引擎会按大小写不敏感解析到同一个文件，签名保护被整个绕开
-    // （与 xorevia-static 的 deny_prefixes 同一纪律）。保守取宽：Linux 上
-    // 只是把大小写变体也纳入保护，绝不会放行任何本该保护的路径
-    let p = prefix.as_bytes();
-    path.len() >= p.len()
-        && path.as_bytes()[..p.len()].eq_ignore_ascii_case(p)
-        && path
-            .get(p.len()..)
-            .is_none_or(|rest| rest.is_empty() || rest.starts_with('/'))
+    // 与路由树同口径：按 `/` 分段并丢弃空段。否则 `//download/file` 或
+    // `/api//download/file` 在字面上不以前缀开头，路由却会命中受保护资源。
+    // 同时保留 ASCII 大小写折叠，覆盖大小写不敏感文件系统。
+    let mut actual = path.split('/').filter(|s| !s.is_empty());
+    let mut expected = prefix.split('/').filter(|s| !s.is_empty());
+    loop {
+        match (expected.next(), actual.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(want), Some(got)) if got.eq_ignore_ascii_case(want) => continue,
+            (Some(_), Some(_)) => return false,
+        }
+    }
 }
 
 fn split_expression(raw: &str) -> Option<(&str, &str)> {
@@ -985,5 +1028,71 @@ mod tests {
         assert_eq!(open.status(), StatusCode::OK);
         let protected = run(link, Request::get("/download/file")).await;
         assert_eq!(protected.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn prefix_matching_ignores_empty_segments_like_the_router() {
+        for path in [
+            "/download/file",
+            "//download/file",
+            "/download//file",
+            "///download/file",
+            "/DOWNLOAD/file",
+        ] {
+            assert!(
+                path_matches_prefix(path, "/download"),
+                "{path} 必须落入受保护前缀"
+            );
+        }
+        assert!(path_matches_prefix(
+            "/api//download/file",
+            "/api/download"
+        ));
+        assert!(!path_matches_prefix("/downloads/file", "/download"));
+        assert!(!path_matches_prefix("/open", "/download"));
+    }
+
+    /// 审计 L-5：时钟回拨不得让判定时间倒退（回拨多少秒 = 已过期链接多活多少秒）。
+    /// `clamp_now` 单调抬升峰值：回拨后的请求仍按见过的最大时间判定。
+    #[test]
+    fn clock_rollback_never_rewinds_the_expiry_check() {
+        let link = SecureLink::new("$arg_sig,$arg_expires", "$uri", "secret").unwrap();
+        // 正常前进
+        assert_eq!(link.clamp_now(1_000), 1_000);
+        // 回拨 500 秒：必须仍按峰值 1000 判定
+        assert_eq!(link.clamp_now(500), 1_000, "回拨不得把判定时间拉回去");
+        // 再次回拨到更早
+        assert_eq!(link.clamp_now(10), 1_000);
+        // 恢复前进：超过峰值后用新时间，并抬升峰值
+        assert_eq!(link.clamp_now(1_200), 1_200);
+        assert_eq!(link.clamp_now(1_100), 1_200);
+
+        // 克隆共享同一峰值（同一进程内所有层一个口径）
+        let clone = link.clone();
+        assert_eq!(clone.clamp_now(0), 1_200);
+    }
+
+    #[test]
+    fn named_variable_uses_the_same_monotonic_clock_as_middleware() {
+        let link = SecureLink::new(
+            "$arg_sig,$arg_expires",
+            "$secure_link_expires$uri",
+            "secret",
+        )
+        .unwrap();
+        let expires = 900u64;
+        let token = hmac_sha256_base64url(b"secret", format!("{expires}/download").as_bytes());
+        let uri = format!("/download?sig={token}&expires={expires}");
+
+        let valid = facts(&uri, 800);
+        assert_eq!(link.value("secure_link", &valid).as_deref(), Some("1"));
+        let expired = facts(&uri, 1_000);
+        assert_eq!(link.value("secure_link", &expired).as_deref(), Some("0"));
+        // 即使没有经过中间件，下游变量求值也不能让过期链接因回拨复活。
+        let rolled_back = facts(&uri, 500);
+        assert_eq!(
+            link.value("secure_link", &rolled_back).as_deref(),
+            Some("0")
+        );
     }
 }

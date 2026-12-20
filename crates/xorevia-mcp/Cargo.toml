@@ -1,6 +1,6 @@
 [package]
 name = "xorevia-mcp"
-version = "0.0.1-alpha.2"
+version = "0.0.1-alpha.3"
 repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,8 @@ serde_json = { workspace = true }
 bytes = { workspace = true }
 # 会话 ID 的 OS CSPRNG(与 xorevia-h3 / xorevia-userid 同源),取代可预测的时间+计数器 FNV 拼接。
 getrandom = { workspace = true }
+# 令牌节流锁中毒时的 fail-open 必须留痕(与面板 panel-throttle 同口径,审计 L-13)。
+xorevia-telemetry = { workspace = true }
 # #[tokio::test] 与异步运行时支撑。
 tokio = { workspace = true }
 

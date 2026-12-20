@@ -38,18 +38,22 @@ export function Sites() {
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const reload = useCallback(async () => {
-    try {
-      const v = await panel.sites()
+  const reload = useCallback((isActive: () => boolean = () => true) => {
+    return panel.sites().then((v) => {
+      if (!isActive()) return
       setSites(v.sites)
       setErr(null)
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-    }
+    }).catch((e) => {
+      if (isActive()) setErr(e instanceof Error ? e.message : String(e))
+    })
   }, [])
 
   useEffect(() => {
-    void reload()
+    let alive = true
+    void reload(() => alive)
+    return () => {
+      alive = false
+    }
   }, [reload])
 
   const submit = async () => {
@@ -107,7 +111,7 @@ export function Sites() {
         <b className="text-foreground">注意：</b>
         站点配置的变更<b className="text-foreground">需要重启进程才生效</b> ——
         本项目没有配置热更新能力（这是已登记的缺口，不是故障）。
-        面板不会假装"点一下就重启了服务"。
+        面板不会假装&ldquo;点一下就重启了服务&rdquo;。
       </div>
 
       {err && (

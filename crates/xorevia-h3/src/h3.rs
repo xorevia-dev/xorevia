@@ -1187,8 +1187,12 @@ impl RequestState {
                         if method.is_some() {
                             return Err(message_err("伪头部重复"));
                         }
-                        if value.is_empty() {
-                            return Err(message_err(":method 为空"));
+                        // 与 h2 / HTTP-1.1 同口径：通用字段值检查放行空格，
+                        // 但 :method 会被代理原样写进上游请求行，必须是完整 token。
+                        if value.is_empty()
+                            || value.as_bytes().iter().any(|b| !is_token_byte(*b))
+                        {
+                            return Err(message_err(":method 含非法字符"));
                         }
                         method = Some(Method::from_token(value.as_bytes()));
                     }

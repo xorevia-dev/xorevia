@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://resources.xorevia.net/ico/xorevia.png" alt="Xorevia" width="96" />
+</p>
+
 # Xorevia
 
 [![Version](https://img.shields.io/badge/version-0.0.1--alpha.2-orange)](https://github.com/xorevia-dev)
@@ -7,7 +11,7 @@ English | [简体中文](README_ZH.md)
 
 **Xorevia** is a high-performance Rust web framework with a **hand-rolled HTTP/1.1 protocol kernel**, self-built HTTP/2 (HPACK / Huffman) and HTTP/3 (QUIC / QPACK / Retry), and a **zero third-party HTTP dependency** protocol layer (no hyper / axum / http / httparse / tower). Capabilities are aligned with nginx item by item (proxy / ACL / rewrite / location / geo / map / SSI / proxy-cache / dav / mail / L4 stream ...).
 
-> Status: `0.0.1-alpha.2`, APIs still evolving. The codebase has been through 9 security-audit rounds (trust boundaries, request smuggling, path traversal, DNS rebinding, ... closed class by class) — see the security baseline at the bottom.
+> Status: `0.0.1-alpha.3`, APIs still evolving. The codebase has been through 9 security-audit rounds (trust boundaries, request smuggling, path traversal, DNS rebinding, ... closed class by class) — see the security baseline at the bottom.
 
 Everything Xorevia ships from lives in this one repository: the framework crates, the shared business assembly, both distribution forms, the panel frontend, the client SDKs and the interop harnesses. The workspace root **is** the repository root, so `cargo` commands run from the checkout.
 
@@ -20,9 +24,9 @@ cargo test --workspace            # framework + both distributions
 
 | Path | Contents |
 |------|------|
-| `crates/` | 59 component/capability crates: the `xorevia` facade, Lite/Standard/Full presets, the ops panel, MCP, ACME, CLI |
+| `crates/` | 62 component/capability crates: the `xorevia` facade, Lite/Standard/Full presets, the ops panel, MCP, ACME, the zh locale pack, CLI |
 | `apps/app-shared/` | Business assembly layer — routes, middleware, state, models; the only copy |
-| `apps/app-atlas/` | **Standalone edition** (default distribution, bin `xorevia`): one process started like nginx, tuned by one optional TOML |
+| `apps/app-atlas/` | **Standalone edition** (default distribution, bin `xorevia`): one process started like nginx, tuned by one mutually exclusive TOML / nginx / Caddyfile / Apache config source |
 | `apps/app-lyra/` | **Embeddable edition** (library): the host owns `main`, the runtime and the signals; `build.rs` can bake the frontend into the binary |
 | `frontend/` | Panel frontend source (`web-src/xorevia-web`, Next.js) and the built artifacts (`web/`) that the server serves |
 | `clients/` | Client SDKs — node / python / go / cpp, contract in `clients/CONTRACT.md` |
@@ -63,7 +67,7 @@ Hard constraints (pinned by workspace lints and tests):
 - **`unsafe` is forbidden** in every crate (`unsafe_code = "forbid"`, inherited everywhere)
 - **Zero third-party HTTP dependencies in the protocol layer**: beyond tokio / bytes / memchr / serde / serde_json, only `socket2` in `xorevia-rt` (the backlog must genuinely apply on every bind path)
 - **Zero-warning standard**: `cargo test` / `cargo check` must be warning-free under both default and trimmed feature sets
-- Library code reads no config files and no environment variables (the single exception is the atlas distribution reading one optional TOML whose keys map onto real knobs)
+- Library code reads no config files and no environment variables (the single exception is the atlas process entry accepting one mutually exclusive config source whose keys map onto real knobs)
 
 ## Capability highlights
 

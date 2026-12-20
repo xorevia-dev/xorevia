@@ -12,6 +12,7 @@
 //  * Parsing is bounds-checked; malformed input raises `JsonError` rather than reading past the end.
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -76,11 +77,20 @@ public:
     std::int64_t as_int64() const {
         require(Type::Number, "number");
         if (!raw_number_.empty()) {
-            try {
-                return std::stoll(raw_number_);
-            } catch (...) {
-                // falls through to the double conversion below
+            std::int64_t out = 0;
+            const char* first = raw_number_.data();
+            const char* last = first + raw_number_.size();
+            auto [ptr, ec] = std::from_chars(first, last, out);
+            if (ec == std::errc() && ptr == last) return out;
+            // 超范围字面量必须报错：旧实现 catch 掉 stoll 后把越界 double
+            // static_cast 到 int64 是未定义行为。
+            if (ec == std::errc::result_out_of_range) {
+                throw JsonError("integer out of range for int64");
             }
+        }
+        // 小数/指数写法走 double，但先做显式范围检查（NaN 也会被这里挡下）。
+        if (!(number_ >= -9223372036854775808.0 && number_ < 9223372036854775808.0)) {
+            throw JsonError("number out of range for int64");
         }
         return static_cast<std::int64_t>(number_);
     }

@@ -9,7 +9,9 @@
 //! - **超限就失败**：头部行数、单行长度、报体体积都受检，返回 502 而不是截断后当成功。
 
 use xorevia_core::http::headers::KnownHeader;
-use xorevia_core::http::parser::{ParserLimits, parse_chunk_size, split_header_line};
+use xorevia_core::http::parser::{
+    ParserLimits, parse_chunk_size, parse_content_length, split_header_line,
+};
 use xorevia_core::http::{HeaderMap, HeaderName, Method, StatusCode, Version};
 use xorevia_core::util::str::push_u64;
 
@@ -327,12 +329,15 @@ pub fn plan_response_body(head: &ResponseHead, head_only: bool) -> Result<BodyFr
 fn consistent_content_length(headers: &HeaderMap) -> Result<Option<u64>, ProxyError> {
     let mut seen: Option<u64> = None;
     for raw in headers.get_all("content-length") {
-        let v = std::str::from_utf8(raw)
-            .map_err(|_| ProxyError::BadResponse("上游 Content-Length 含非 UTF-8 字节".into()))?;
-        let n: u64 = v
-            .trim()
-            .parse()
-            .map_err(|_| ProxyError::BadResponse(format!("上游 Content-Length 非法: {v:?}")))?;
+        // 与服务端请求解析器共用同一份严格口径：只吞 HTTP OWS、只接受
+        // 十进制数字。`str::trim().parse()` 会放走 "+5" / Unicode 空白，
+        // 让代理与严格前端对同一声明得出不同结论（走私前置条件）。
+        let n = parse_content_length(raw).ok_or_else(|| {
+            ProxyError::BadResponse(format!(
+                "上游 Content-Length 非法: {:?}",
+                String::from_utf8_lossy(raw)
+            ))
+        })?;
         match seen {
             None => seen = Some(n),
             Some(prev) if prev != n => {
@@ -450,6 +455,21 @@ mod tests {
 
     fn head_of(raw: &[u8]) -> ResponseHead {
         parse_response_head(raw, &ParserLimits::default()).expect("应当能解析")
+    }
+
+    #[test]
+    fn upstream_content_length_uses_the_strict_parser() {
+        let mut h = HeaderMap::new();
+        h.append("content-length", " 5 ");
+        assert_eq!(consistent_content_length(&h).unwrap(), Some(5));
+        for bad in ["+5", "5\u{a0}", "\u{a0}5", "-1", "1.5"] {
+            let mut h = HeaderMap::new();
+            h.append("content-length", bad);
+            assert!(
+                consistent_content_length(&h).is_err(),
+                "{bad:?} 不能被当成合法长度"
+            );
+        }
     }
 
     #[test]

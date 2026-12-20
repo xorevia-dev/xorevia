@@ -1,0 +1,119 @@
+name: Publish npm mirrors
+
+# 打 `npm-mirrors-v*` 标签（或手动触发）时，把 `crates/*` 的每个可发布 crate
+# 发成一个 npm 元数据镜像包（`@xorevia-dev/<短名>`），让 npm 侧的包数与
+# crates.io 的 62 个可发布 crate 对齐。包内容由 `scripts/gen-npm-mirrors.mjs`
+# 生成：README + `crate.json`（版本/feature/依赖快照），**不含可执行 JS**
+# —— Rust 组件不能在 Node 里 require，镜像包只承载版本与能力信息。
+#
+# 三个约束，缺一个都别跑：
+#   * **默认只 dry-run**：手动触发时 `publish` 默认 `false`，必须显式填 `true`
+#     才真的 `npm publish`。npm 包名一经发布**不能删除**（只能 deprecate），
+#     误发 62 个包是不可逆的外部副作用，所以默认值必须是安全的那一侧。
+#   * **幂等**：发布前查 registry，`<name>@<version>` 已存在就跳过——重跑安全，
+#     也能在部分失败后原样续跑。
+#   * **版本闸门**：生成脚本会校验仓库根 `VERSION` 与每个 crate 版本逐字相同，
+#     漂移时在生成阶段就失败（npm 与 crates.io 的版本因此恒等）。
+#
+# 需要仓库 Secrets 配置 NPM_TOKEN（npmjs.com → Access Tokens → Granular/Automation，
+# 需要对 `@xorevia-dev` scope 的 publish 权限）。provenance 要求仓库公开，
+# 且 package.json 的 repository 与仓库地址一致（脚本已从 workspace 元数据填好）。
+
+on:
+  push:
+    tags: ["npm-mirrors-v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "true = 真的发布；false/留空 = 只跑 npm publish --dry-run"
+        required: false
+        default: "false"
+      only:
+        description: "只处理这些（逗号分隔；可写 npm 包名、crate 名或短名；留空 = 全部）"
+        required: false
+        default: ""
+
+permissions:
+  id-token: write   # npm provenance
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      INPUT_PUBLISH: ${{ inputs.publish || 'true' }}
+      INPUT_ONLY: ${{ inputs.only || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Diagnose token empty
+        if: env.INPUT_PUBLISH == 'true' && env.NODE_AUTH_TOKEN == ''
+        run: |
+          echo "::error::NPM_TOKEN 是空的：Secret 没配在 Repository secrets 里，或名字不一致"
+          exit 1
+
+      - name: Generate mirror packages
+        run: node scripts/gen-npm-mirrors.mjs --out dist/npm-mirrors --tsv dist/npm-mirrors.tsv
+
+      - name: Publish (idempotent, skips existing versions)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # 标签触发时没有 inputs：按"真发布"处理（标签本身就是发布意图）。
+          publish="${INPUT_PUBLISH:-false}"
+          only=",${INPUT_ONLY:-},"
+          total=0; ok=0; skip=0; fail=0
+          while IFS=$'\t' read -r name version tag dir; do
+            [ -n "${name:-}" ] || continue
+            short="${name##*/}"
+            crate="xorevia-$short"
+            if [ "$only" != ",," ] && [[ "$only" != *",$name,"* && "$only" != *",$short,"* && "$only" != *",$crate,"* ]]; then
+              continue
+            fi
+            total=$((total + 1))
+            encoded="${name/\//%2F}"
+            if curl -fsS -m 15 "https://registry.npmjs.org/$encoded" 2>/dev/null | grep -q "\"$version\""; then
+              echo "skip   $name@$version（registry 已存在）"
+              skip=$((skip + 1))
+              continue
+            fi
+            if [ "$publish" = "true" ]; then
+              if (cd "$dir" && npm publish --provenance --access public --tag "$tag"); then
+                echo "sent   $name@$version"
+                ok=$((ok + 1))
+              else
+                echo "::error::$name@$version 发布失败"
+                fail=$((fail + 1))
+              fi
+            else
+              if (cd "$dir" && npm publish --dry-run --access public --tag "$tag"); then
+                echo "dry    $name@$version"
+                ok=$((ok + 1))
+              else
+                echo "::error::$name@$version dry-run 失败"
+                fail=$((fail + 1))
+              fi
+            fi
+            sleep 2   # 62 个包连发时给 registry 一点间隔
+          done < dist/npm-mirrors.tsv
+
+          {
+            echo "### npm mirrors"
+            echo ""
+            echo "| 结果 | 条数 |"
+            echo "|------|------|"
+            echo "| 待处理 | $total |"
+            echo "| 成功（$([ "$publish" = "true" ] && echo publish || echo dry-run)） | $ok |"
+            echo "| 跳过（已存在） | $skip |"
+            echo "| 失败 | $fail |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$fail" -gt 0 ]; then
+            exit 1
+          fi

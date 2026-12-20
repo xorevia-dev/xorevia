@@ -1,6 +1,6 @@
 {
   "name": "xorevia-web",
-  "version": "0.0.1-alpha.1",
+  "version": "0.0.1-alpha.3",
   "type": "module",
   "private": true,
   "scripts": {
@@ -39,7 +39,8 @@
   },
   "overrides": {
     "@ts-morph/common": {
-      "minimatch": "11.0.1"
-    }
+      "minimatch": "11.0.12"
+    },
+    "cross-spawn": "7.1.1"
   }
 }
